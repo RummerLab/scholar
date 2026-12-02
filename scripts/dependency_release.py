@@ -11,6 +11,40 @@ from pathlib import Path
 
 PIN = re.compile(r"^([\w.-]+)==([^\s;]+)(?:\s*;\s*(.*?))?\s*(?:\\)?$")
 VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)$")
+DIRECT = re.compile(
+    r"""
+    ^\s*
+    ([A-Za-z0-9][A-Za-z0-9._-]*)
+    (?:\[[^\]]*\])?
+    \s*
+    ([^\s;#]+)?
+    """,
+    re.VERBOSE,
+)
+LOWER = re.compile(r">=\s*([^,;\s]+)")
+UPPER = re.compile(r"<\s*([^,;\s]+)")
+
+
+def normalize_name(name: str) -> str:
+    """PEP 503-style normalization for requirement and lock names."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def version_key(version: str) -> tuple:
+    """Order dotted numeric public versions; non-numeric tails sort after numbers."""
+    parts = []
+    for part in version.split("+")[0].split("."):
+        parts.append((0, int(part)) if part.isdigit() else (1, part))
+    return tuple(parts)
+
+
+def band_ceiling(version: str) -> str:
+    """Keep upgrades in the current major (minor for 0.x)."""
+    public = version.split("+")[0]
+    numbers = public.split(".")
+    major = int(numbers[0])
+    minor = int(numbers[1]) if len(numbers) > 1 else 0
+    return str(major + 1) if major else f"0.{minor + 1}"
 
 
 def lock_graph(content: str) -> frozenset:
@@ -20,21 +54,65 @@ def lock_graph(content: str) -> frozenset:
         match = PIN.fullmatch(line.rstrip(" \\"))
         if match:
             name, version, marker = match.groups()
-            graph.add((re.sub(r"[-_.]+", "-", name).lower(), version, marker or ""))
+            graph.add((normalize_name(name), version, marker or ""))
     return frozenset(graph)
 
 
-def upgrade_constraints(content: str) -> str:
-    """Keep upgrades in the current major (minor for 0.x), without downgrades."""
+def direct_bounds(
+    content: str, root: Path | None = None
+) -> dict[str, tuple[str | None, str | None]]:
+    """Read simple direct floors/ceilings, following ``-r`` includes."""
+    bounds: dict[str, tuple[str | None, str | None]] = {}
+    for raw in content.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("-r ") or line.startswith("--requirement "):
+            reference = line.split(None, 1)[1]
+            if root is not None:
+                included = (root / reference).read_text()
+                for name, value in direct_bounds(included, root).items():
+                    bounds[name] = value
+            continue
+        if line.startswith("-"):
+            continue
+        match = DIRECT.match(line)
+        if not match or not match.group(2):
+            continue
+        name = normalize_name(match.group(1))
+        spec = match.group(2)
+        lower = LOWER.search(spec)
+        upper = UPPER.search(spec)
+        bounds[name] = (
+            lower.group(1) if lower else None,
+            upper.group(1) if upper else None,
+        )
+    return bounds
+
+
+def upgrade_constraints(
+    content: str, requirements: str | None = None, root: Path | None = None
+) -> str:
+    """Keep upgrades in-band, but honor Dependabot floors that leave the old band."""
+    directs = direct_bounds(requirements, root) if requirements is not None else {}
     lines = []
     for name, version, marker in sorted(lock_graph(content)):
         public = version.split("+")[0]
-        numbers = public.split(".")
-        major = int(numbers[0])
-        minor = int(numbers[1]) if len(numbers) > 1 else 0
-        ceiling = str(major + 1) if major else f"0.{minor + 1}"
+        floor = public
+        ceiling = band_ceiling(public)
+        if direct := directs.get(name):
+            lower, upper = direct
+            # Only adopt a higher direct floor when it escapes this lock entry's
+            # band. Marker-specific older pins (e.g. py3.10) must keep theirs.
+            if lower is not None and version_key(lower) >= version_key(ceiling):
+                floor = lower
+                ceiling = band_ceiling(floor)
+                if upper is not None:
+                    ceiling = upper
+            elif upper is not None and version_key(upper) < version_key(ceiling):
+                ceiling = upper
         suffix = f" ; {marker}" if marker else ""
-        lines.append(f"{name}>={public},<{ceiling}{suffix}")
+        lines.append(f"{name}>={floor},<{ceiling}{suffix}")
     return "\n".join(lines) + "\n"
 
 
@@ -123,7 +201,13 @@ def update(root: Path) -> None:
             ("requirements-dev.lock", "requirements-dev.txt"),
         ):
             constraints = Path(temp) / name
-            constraints.write_text(upgrade_constraints(before[name]))
+            constraints.write_text(
+                upgrade_constraints(
+                    before[name],
+                    requirements=(root / source).read_text(),
+                    root=root,
+                )
+            )
             command = [
                 "uv",
                 "pip",

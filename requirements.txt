@@ -10,7 +10,8 @@ requests[socks]>=2.34.2
 requests-cache>=1.3.3
 python-dotenv>=1.2.4
 pytz>=2026.6
-pdfplumber>=0.11.11
+# 0.11.10 is the newest pdfplumber that works on Python 3.10 (Pillow 13 needs 3.11+).
+pdfplumber>=0.11.10
 googlesearch-python>=1.3.0
 scrapling[fetchers]>=0.5
 apify_fingerprint_datapoints>=0.16.0,<0.17
