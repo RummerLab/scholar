@@ -58,7 +58,9 @@ def lock_graph(content: str) -> frozenset:
     return frozenset(graph)
 
 
-def direct_bounds(content: str, root: Path | None = None) -> dict[str, tuple[str | None, str | None]]:
+def direct_bounds(
+    content: str, root: Path | None = None
+) -> dict[str, tuple[str | None, str | None]]:
     """Read simple direct floors/ceilings, following ``-r`` includes."""
     bounds: dict[str, tuple[str | None, str | None]] = {}
     for raw in content.splitlines():
@@ -88,7 +90,9 @@ def direct_bounds(content: str, root: Path | None = None) -> dict[str, tuple[str
     return bounds
 
 
-def upgrade_constraints(content: str, requirements: str | None = None, root: Path | None = None) -> str:
+def upgrade_constraints(
+    content: str, requirements: str | None = None, root: Path | None = None
+) -> str:
     """Keep upgrades in-band, but honor Dependabot floors that leave the old band."""
     directs = direct_bounds(requirements, root) if requirements is not None else {}
     lines = []

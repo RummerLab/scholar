@@ -48,9 +48,7 @@ def test_constraints_keep_marker_pins_when_direct_floor_stays_in_band():
 
 
 def test_constraints_follow_requirement_includes(tmp_path):
-    (tmp_path / "requirements.txt").write_text(
-        "apify_fingerprint_datapoints>=0.16.0,<0.17\n"
-    )
+    (tmp_path / "requirements.txt").write_text("apify_fingerprint_datapoints>=0.16.0,<0.17\n")
     lock = "apify-fingerprint-datapoints==0.15.0\nruff==0.17.3\n"
     requirements = "-r requirements.txt\nruff>=0.17.6,<0.18\n"
     constraints = upgrade_constraints(lock, requirements=requirements, root=tmp_path)
