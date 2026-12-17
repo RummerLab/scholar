@@ -1,6 +1,6 @@
 [project]
 name = "scholar"
-version = "1.2.26"
+version = "1.2.27"
 description = "Google Scholar scraper and API"
 readme = "README.md"
 requires-python = ">=3.9"
