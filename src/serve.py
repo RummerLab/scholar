@@ -29,6 +29,8 @@ SCHOLAR_DATA_DIR_ABS = os.path.abspath(SCHOLAR_DATA_DIR)
 
 # HTTP cache: clients revalidate after 1 day to pick up citation/score updates
 DOI_CACHE_MAX_AGE = 86400  # 1 day
+# Failed or blocked lookups: absorbs bursts, but clients see a recovery within minutes
+DOI_FAILED_CACHE_MAX_AGE = 300
 
 
 def _validated_scholar_id(scholar_id: str) -> str | None:
@@ -228,16 +230,23 @@ def _normalize_doi_for_api(doi: str) -> str:
     return normalize_doi(doi)
 
 
-def _doi_cache_headers(last_fetch: str, doi: str) -> dict[str, str]:
-    """Return Cache-Control, Last-Modified, and ETag for DOI responses (1-day client cache)."""
+def _doi_cache_headers(
+    last_fetch: str, doi: str, last_fetched_result: str | None
+) -> dict[str, str]:
+    """
+    Return Cache-Control, Last-Modified, and ETag for DOI responses.
+    Clients cache for 1 day, or briefly if the last lookup failed or was blocked.
+    """
     try:
         dt = datetime.fromisoformat(last_fetch.replace("Z", "+00:00"))
         last_modified = formatdate(dt.timestamp(), usegmt=True)
     except (ValueError, TypeError):
         last_modified = formatdate(None, usegmt=True)
     etag = hashlib.sha256(f"{doi}:{last_fetch}".encode()).hexdigest()
+    failed = last_fetched_result in ("error", "blocked")
+    max_age = DOI_FAILED_CACHE_MAX_AGE if failed else DOI_CACHE_MAX_AGE
     return {
-        "Cache-Control": f"public, max-age={DOI_CACHE_MAX_AGE}, must-revalidate",
+        "Cache-Control": f"public, max-age={max_age}, must-revalidate",
         "Last-Modified": last_modified,
         "ETag": f'"{etag}"',
     }
@@ -318,7 +327,7 @@ def get_altmetric(doi: str):
         resp = jsonify(body)
         resp.headers["Cache-Control"] = "no-store"
         return resp, 401
-    headers = _doi_cache_headers(result.last_fetch, result.doi)
+    headers = _doi_cache_headers(result.last_fetch, result.doi, result.last_fetched_result)
     etag = hashlib.sha256(f"{result.doi}:{result.last_fetch}".encode()).hexdigest()
     if _etag_matches_request(etag, request.headers.get("If-None-Match")):
         resp = make_response("", 304)
@@ -367,7 +376,7 @@ def get_google_citations(doi: str):
         resp = jsonify(body)
         resp.headers["Cache-Control"] = "no-store"
         return resp, 401
-    headers = _doi_cache_headers(result.last_fetch, result.doi)
+    headers = _doi_cache_headers(result.last_fetch, result.doi, result.last_fetched_result)
     etag = hashlib.sha256(f"{result.doi}:{result.last_fetch}".encode()).hexdigest()
     if _etag_matches_request(etag, request.headers.get("If-None-Match")):
         resp = make_response("", 304)
@@ -418,7 +427,7 @@ def get_crossref(doi: str):
         resp = jsonify(body)
         resp.headers["Cache-Control"] = "no-store"
         return resp, 404
-    headers = _doi_cache_headers(result.last_fetch or "", result.doi)
+    headers = _doi_cache_headers(result.last_fetch or "", result.doi, result.last_fetched_result)
     etag = hashlib.sha256(f"{result.doi}:{result.last_fetch}".encode()).hexdigest()
     if _etag_matches_request(etag, request.headers.get("If-None-Match")):
         resp = make_response("", 304)
