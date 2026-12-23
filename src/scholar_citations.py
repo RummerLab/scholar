@@ -111,8 +111,10 @@ def _doi_metrics_cache_file(doi: str, prefix: str) -> Path | None:
     """Resolved cache file path for a DOI + kind, or ``None`` if inputs are not cache-safe."""
     if prefix not in _ALLOWED_CACHE_PREFIX:
         return None
-    doi_n = normalize_doi(doi)
-    safe = _normalize_doi_for_cache(doi_n)
+    return _cache_path_for_stem(_normalize_doi_for_cache(doi), prefix)
+
+
+def _cache_path_for_stem(safe: str, prefix: str) -> Path | None:
     if not _CACHE_SAFE_STEM_RE.fullmatch(safe):
         return None
     name = f"{prefix}_{safe}.json"
@@ -129,13 +131,41 @@ def _listdir_cache_json_path(name: str) -> Path | None:
     return safe_path_under(CACHE_DIR, name)
 
 
-def _normalize_doi_for_cache(doi: str) -> str:
-    """Safe filename stem from DOI while preserving legacy simple filenames."""
-    legacy_stem = normalize_doi(doi).replace("/", "_").replace(":", "_").strip()
+def _quote_cache_stem(stem: str) -> str:
     return quote(
-        legacy_stem,
+        stem,
         safe="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-",
     )
+
+
+def _normalize_doi_for_cache(doi: str) -> str:
+    """Filename stem for a DOI, different for every DOI.
+
+    Only the slash after the ``10.x`` prefix becomes ``_``. Later slashes and colons are
+    percent-encoded, so ``a/b``, ``a:b`` and ``a_b`` do not share a file.
+    """
+    prefix, slash, suffix = normalize_doi(doi).partition("/")
+    return _quote_cache_stem(f"{prefix}_{suffix}" if slash else prefix)
+
+
+def _old_cache_stem(doi: str) -> str:
+    """Stem used before, with every slash and colon as ``_``."""
+    return _quote_cache_stem(normalize_doi(doi).replace("/", "_").replace(":", "_"))
+
+
+def _doi_metrics_cache_to_read(doi: str, prefix: str) -> Path | None:
+    """The existing cache file for ``doi``, under its current or else its old name."""
+    for path in (
+        _doi_metrics_cache_file(doi, prefix),
+        _cache_path_for_stem(_old_cache_stem(doi), prefix),
+    ):
+        if path is None or not path.is_file():
+            continue
+        data = _read_cache_json_object(path) or {}
+        # An old name can belong to another DOI; the oldest entries have no doi
+        if _normalized_doi_from_cache_data(data) in (None, normalize_doi(doi)):
+            return path
+    return None
 
 
 def _read_cache_json_object(path: Path) -> dict | None:
@@ -176,8 +206,8 @@ def _doi_from_cache_filename(name: str, expected_prefix: str) -> str | None:
     match = _CACHE_JSON_BASENAME_RE.match(name)
     if not match or match.group("prefix") != expected_prefix:
         return None
-    stem = unquote(match.group("safe"))
-    doi = stem.replace("_", "/")
+    # The first "_" is the slash after the prefix; any other one is taken as part of the DOI
+    doi = unquote(match.group("safe").replace("_", "/", 1))
     return normalize_doi(doi) if doi else None
 
 
@@ -226,15 +256,12 @@ def _authors_contain_allowed(
 
 def _read_cache(doi: str, prefix: str) -> tuple[dict | None, bool]:
     """Return (cached_value, is_expired). Cached value has 'value' and 'expires_at'."""
-    p = _doi_metrics_cache_file(doi, prefix)
-    if p is None or not p.is_file():
+    p = _doi_metrics_cache_to_read(doi, prefix)
+    if p is None:
         return None, True
     try:
         data = _read_cache_json_object(p)
         if data is None:
-            return None, True
-        # Different DOIs can share a filename (a/b and a_b); older entries have no doi
-        if _normalized_doi_from_cache_data(data) not in (None, normalize_doi(doi)):
             return None, True
         exp_dt = _parse_cache_datetime(data.get("expires_at"))
         if exp_dt is None:
@@ -303,8 +330,12 @@ def list_cached_dois_with_warning(
             if data is None:
                 continue
             doi = _normalized_doi_from_cache_data(data)
-            if data.get("warning") and doi:
-                dois.add(doi)
+            if not data.get("warning") or not doi:
+                continue
+            # An old file is never rewritten, so a newer one replaces its warning
+            if _doi_metrics_cache_to_read(doi, prefix.rstrip("_")) not in (None, p):
+                continue
+            dois.add(doi)
     return dois
 
 
@@ -339,8 +370,8 @@ def list_cached_successful_dois_older_than(seconds: int) -> set[str]:
 
 def scholar_fetched_at(doi: str) -> datetime | None:
     """When the Scholar entry for ``doi`` was last written, or None if there is none."""
-    p = _doi_metrics_cache_file(doi, "scholar")
-    if p is None or not p.is_file():
+    p = _doi_metrics_cache_to_read(doi, "scholar")
+    if p is None:
         return None
     return _fetched_at(_read_cache_json_object(p) or {}, p)
 

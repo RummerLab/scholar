@@ -8,6 +8,10 @@ so that all HTTP traffic (DOI APIs, Scrapling, scholarly, etc.) is cached.
 import os
 
 import requests_cache
+from dotenv import load_dotenv
+
+# This module is imported first, so a local .env must be loaded here to apply to it
+load_dotenv()
 
 CACHE_DIR = os.environ.get("CACHE_DIR", "cache")
 CACHE_DB = os.path.join(CACHE_DIR, "http_cache")

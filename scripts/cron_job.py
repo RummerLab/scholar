@@ -20,9 +20,8 @@ from pathlib import Path
 APP_DIR = "/app"
 APP_USER = "app_user"
 SCHOLAR_IDS = ("ynWS968AAAAJ", "g9B1IoQAAAAJ", "cXDRggIAAAAJ")
-# Where the jobs write (two volumes and the log of src/logger.py); a manual
-# `docker exec` as root can leave files there.
-WRITABLE_DIRS = ("/app/scholar_data", "/app/cache", "/app/src/logs")
+# Where the jobs write (two volumes); a manual `docker exec` as root can leave files there.
+WRITABLE_DIRS = ("/app/scholar_data", "/app/cache")
 CONTAINER_ENVIRON = Path("/proc/1/environ")
 LOCK_FILE = Path("/run/scholar_cron.lock")
 LOCK_WAIT_SECONDS = 12 * 60 * 60

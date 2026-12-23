@@ -369,7 +369,7 @@ A DOI request has 17 seconds for all of its upstream lookups (Crossref, Altmetri
 - `CACHE_DIR` – HTTP cache directory (default: `cache`)
 - `CACHE_EXPIRE_SECONDS` – Cache expiry (default: 30 days)
 - `ALLOW_REFRESH` – Set to `1` to let `?refresh=1` bypass the cache on `/altmetric`, `/google-citations` and `/crossref` (default: off; local development only, as any caller could then force upstream fetches)
-- `FRESH_DATA_SECONDS` – Skip full fetch if data is newer (default: 7 days; `.env.template` sets 20 hours, so that the daily run is not skipped when start times move)
+- `FRESH_DATA_SECONDS` – Skip full fetch if data is newer (default: 7 days; `.env.template` sets 12 hours, so that the daily run is not skipped when start times move)
 - `SCRAPE_TIMEOUT_SECONDS` – Time limit for one scholar's fetch (default: 14400, 4 hours; `0` disables). See [Scraper runs](#scraper-runs)
 - `ALLOW_PUBLICATION_SHRINK` – Set to `1` for one run to accept a much shorter publication list (default: off). See [Scraper runs](#scraper-runs)
 - `COAUTHOR_DELAY`, `PUBLICATION_DELAY` – Rate limiting (seconds)
