@@ -20,7 +20,7 @@ from urllib.parse import quote
 import requests
 import requests_cache
 
-from .doi_utils import normalize_doi
+from .doi_utils import normalize_doi, title_key, titles_match
 from .logger import print_warn
 from .path_safety import safe_path_under
 
@@ -70,9 +70,10 @@ CROSSREF_WORKS = f"{CROSSREF_BASE}/works"
 # Statuses that mean the DOI is not in Crossref; other failures may succeed on retry
 _NOT_FOUND_STATUSES = (404, 410)
 
-# Title cache files without this marker stored failed searches as misses (``None``)
+# Unversioned title cache files stored failed searches as misses (``None``), and
+# versions up to 2 stored DOIs without checking the title
 _TITLE_CACHE_VERSION_KEY = "_version"
-_TITLE_CACHE_VERSION = 2
+_TITLE_CACHE_VERSION = 3
 
 _logged_failures: set[str] = set()
 _crossref_title_cache: dict[str, Any] | None = None
@@ -102,9 +103,11 @@ def _load_title_cache() -> dict[str, Any]:
             pass
     if not isinstance(cache, dict):
         cache = {}
-    if cache.get(_TITLE_CACHE_VERSION_KEY) != _TITLE_CACHE_VERSION:
-        # Unversioned misses may only be old outages, so search those titles again
-        cache = {key: doi for key, doi in cache.items() if doi is not None}
+    version = cache.get(_TITLE_CACHE_VERSION_KEY)
+    if version != _TITLE_CACHE_VERSION:
+        # The title check only narrows matches, so version 2 misses still hold
+        misses = {key: None for key, doi in cache.items() if doi is None}
+        cache = misses if version == 2 else {}
         cache[_TITLE_CACHE_VERSION_KEY] = _TITLE_CACHE_VERSION
     _crossref_title_cache = cache
     return _crossref_title_cache
@@ -213,19 +216,44 @@ def crossref_response_from_message(message: dict[str, Any]) -> CrossrefResponse 
         return None
 
 
-def _match_doi(items: list[dict[str, Any]], author_last_name: str) -> str | None:
-    """First DOI whose authors include the family name, or first DOI if no name is given."""
+def _work_titles(work: dict[str, Any]) -> list[str]:
+    """A work's titles, each also joined to its subtitle, which Crossref stores apart."""
+    titles = [str(title) for title in work.get("title") or []]
+    subtitles = work.get("subtitle") or []
+    return titles + [f"{title}: {subtitle}" for title in titles for subtitle in subtitles]
+
+
+def work_title_matches(work: dict[str, Any], title: str) -> bool:
+    """True if a Crossref work (search item or works ``message``) has this title."""
+    return any(titles_match(title, candidate) for candidate in _work_titles(work))
+
+
+def _has_author(item: dict[str, Any], family_name: str) -> bool:
+    return any(
+        isinstance(author, dict) and family_name in (author.get("family") or "").lower()
+        for author in item.get("author", [])
+    )
+
+
+def _match_doi(items: list[dict[str, Any]], title: str, author_last_name: str) -> str | None:
+    """
+    DOI of the item with this title and, if a family name is given, that author.
+
+    An exact title wins. Otherwise the shortened or subtitled matches must agree on one
+    DOI, as "Title: part one" and "Title: part two" both extend "Title".
+    """
     author_lower = author_last_name.strip().lower()
-    for item in items:
-        doi = item.get("DOI")
-        if not doi:
-            continue
-        if not author_lower:
-            return doi
-        for author in item.get("author", []):
-            if isinstance(author, dict) and author_lower in (author.get("family") or "").lower():
-                return doi
-    return None
+    candidates = [
+        item
+        for item in items
+        if item.get("DOI") and (not author_lower or _has_author(item, author_lower))
+    ]
+    wanted = title_key(title)
+    for item in candidates:
+        if wanted and wanted in map(title_key, _work_titles(item)):
+            return item["DOI"]
+    matches = {item["DOI"] for item in candidates if work_title_matches(item, title)}
+    return matches.pop() if len(matches) == 1 else None
 
 
 def search_doi_by_title(pub_title: str, author_last_name: str) -> str | None:
@@ -265,7 +293,7 @@ def search_doi_by_title(pub_title: str, author_last_name: str) -> str | None:
         items = resp.json()["message"]["items"]
         if not isinstance(items, list):
             raise ValueError("no item list in response")
-        doi = _match_doi(items, author_last_name or "")
+        doi = _match_doi(items, pub_title.strip(), author_last_name or "")
     except (
         CrossrefUnavailableError,
         requests.RequestException,

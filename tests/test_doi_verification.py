@@ -27,7 +27,7 @@ def isolated(monkeypatch):
     monkeypatch.setattr(doi, "sites_blocking_scrappers", [])
     for cached in (
         doi.check_doi_via_redirect,
-        doi.get_doi_api,
+        doi._fetch_json,
         doi.get_url_content_using_requests,
         doi.get_url_content_using_scrapling,
     ):

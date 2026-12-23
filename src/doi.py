@@ -2,13 +2,15 @@ import io
 import re
 import time
 from functools import lru_cache
-from urllib.parse import parse_qsl, urlparse
+from html.parser import HTMLParser
+from urllib.parse import parse_qsl, urlparse, urlsplit
 
 import pdfplumber
 import requests
 import requests_cache
 from googlesearch import search
 
+from .doi_utils import normalize_doi, titles_match
 from .logger import print_error, print_info, print_misc, print_warn
 
 # List of websites that block web scrapers
@@ -20,6 +22,9 @@ last_scraped = {}
 # Kept short: the daily cron job reaches this
 CAPTCHA_MAX_ATTEMPTS = 4
 CAPTCHA_RETRY_DELAY_SECONDS = 10
+
+# Google results examined before giving up on a title; each one may need a page fetch
+GOOGLE_MAX_RESULTS = 5
 
 # Challenge page markup, and challenge page titles. A page that only loads reCAPTCHA
 # or embeds its widget is an ordinary page. The lookarounds skip "recaptcha-form".
@@ -61,11 +66,22 @@ def get_url_content(url):
 
 def get_doi(url, author):
     """Get DOI from URL or page content."""
+    if not url:
+        return None
+
     # First try to extract DOI from URL
-    doi = extract_doi_from_url(url)
-    if doi:
-        print_info(f"Found DOI in URL: {doi}")
-        return doi
+    candidates = _doi_candidates_from_url(url)
+    if len(candidates) == 1:
+        print_info(f"Found DOI in URL: {candidates[0]}")
+        return candidates[0]
+    # A trailing number may or may not be part of the DOI, so only a registered one will do
+    for doi in candidates:
+        status = _handle_status(doi)
+        if status:
+            print_info(f"Found registered DOI in URL: {doi}")
+            return doi
+        if status is None:  # The shorter DOI must not be taken on a failed check
+            break
 
     # Then try to get it from page content
     html = get_url_content(url)
@@ -121,13 +137,94 @@ def get_doi_from_title(pub_title, author):
         time.sleep(1)
     last_scraped[domain] = time.time()
 
-    results = search(pub_title)
-    for result in results:
-        print_warn(f"Getting DOI from Google Search result {result}")
-        doi = get_doi(result, author)
-        if doi:
-            return doi
+    # Iterating can fail too, as search() is a generator
+    try:
+        for number, result in enumerate(search(pub_title), start=1):
+            print_warn(f"Getting DOI from Google Search result {result}")
+            try:
+                doi = get_doi(result, author)
+                if doi and _doi_has_title(doi, result, pub_title):
+                    return doi
+            except Exception as e:
+                print_warn(f"Skipping Google Search result {result}: {e}")
+            if number >= GOOGLE_MAX_RESULTS:
+                break
+    except Exception as e:
+        print_error(f"Google Search fallback failed for {pub_title[:60]}: {e}")
     return None
+
+
+def _doi_has_title(doi, url, pub_title):
+    """
+    True if Crossref's record for the DOI has this title. A DOI that Crossref does not
+    have (such as a DataCite one) is checked against the title of the page instead.
+    """
+    from .crossref import (
+        CrossrefUnavailableError,
+        get_crossref_works_response,
+        work_title_matches,
+    )
+
+    try:
+        record = get_crossref_works_response(doi)
+    except CrossrefUnavailableError:
+        print_warn(f"Cannot check the title of {doi}: Crossref is unavailable")
+        return False
+
+    if record:
+        matched = work_title_matches(record.get("message") or {}, pub_title)
+    else:
+        matched = _page_has_title(get_url_content(url), pub_title)
+    if not matched:
+        print_warn(f"Rejected DOI {doi}: its title is not '{pub_title[:60]}'")
+    return matched
+
+
+class _HeadParser(HTMLParser):
+    """Collects ``<meta>`` tags, DOI links and the ``<title>`` of a page."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta: list[tuple[str, str]] = []
+        self.doi_links: list[str] = []
+        self.title = ""
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        values = {name: value or "" for name, value in attrs}
+        if tag == "meta":
+            name = values.get("name") or values.get("property") or ""
+            self.meta.append((name.lower(), values.get("content", "").strip()))
+        elif tag == "a" and "doi" in values.get("class", "").lower():
+            href = values.get("href", "")
+            if match := re.match(r"https?://(?:dx\.)?doi\.org/(.+)", href, re.IGNORECASE):
+                self.doi_links.append(match.group(1))
+        elif tag == "title" and not self.title:
+            self._in_title = True
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+
+
+def _parse_head(html):
+    parser = _HeadParser()
+    parser.feed(html or "")
+    parser.close()
+    return parser
+
+
+def _page_has_title(html, pub_title):
+    head = _parse_head(html)
+    names = ("citation_title", "dc.title", "og:title")
+    titles = [content for name, content in head.meta if name in names]
+    # <title> usually ends with the site or journal name
+    titles += [head.title, head.title.rsplit("|", 1)[0]]
+    return any(titles_match(pub_title, title) for title in titles)
 
 
 def get_content_from_pdf(pdf_bytes, url):
@@ -334,37 +431,30 @@ def get_url_content_using_scrapling(url):
 
 
 def extract_doi_metadata(html):
-    if html is None:
-        return []
+    """
+    DOIs a page declares for itself, from its ``<meta>`` tags, or else its DOI links
+    (e.g. a.doi on ScienceDirect). A single ``citation_doi`` outranks other tags.
+    """
+    head = _parse_head(html)
+    tagged = []
+    for name, content in head.meta:
+        value = re.sub(r"^doi:\s*", "", content, flags=re.IGNORECASE)
+        if name and re.fullmatch(r"10\.\d{4,9}/\S+", value):
+            tagged.append((name, normalize_doi(value)))
 
-    # <meta name="prism.doi" content="doi:10.1038/nclimate2195"/>
-    # <meta name="dc.identifier" content="doi:10.1038/nclimate2195"/>
-    # <meta name="DOI" content="10.1038/nclimate2195"/>
-    # <meta name="citation_doi" content="10.1038/nclimate2195"/>
-    # pattern = r'<meta name="[^"]*doi[^"]*" content="doi:?(10.\d{4,9}/[-._()/:A-Z0-9]+)"'
-    # pattern = r'<meta name="[^"]*doi[^"]*" content="doi:?(10\.\d{4,9}/[-._()/:A-Z0-9]+)"'
-
-    # Check HTML meta tags for DOIs
-    pattern = r"<meta name=\".*\" content=\"(?:doi:)?(10\.\d{4,9}/[-._()/:a-zA-Z0-9]+)\""
-    matches = list(dict.fromkeys(re.findall(pattern, html, re.IGNORECASE)))
-    if matches:
-        return matches
-
-    # Check HTML for DOIs a tag with class doi e.g., a.doi on https://www.sciencedirect.com/science/article/abs/pii/S1095643313002031
-    pattern = r'<a[^>]*class="[^"]*doi[^"]*"[^>]*href="https://doi.org/([^"]+)"'
-    matches = list(dict.fromkeys(re.findall(pattern, html, re.IGNORECASE)))
-    if matches:
-        return matches
-
-    return []
+    citation = list(dict.fromkeys(doi for name, doi in tagged if name == "citation_doi"))
+    if len(citation) == 1:
+        return citation
+    dois = [doi for _, doi in tagged] or [normalize_doi(doi) for doi in head.doi_links]
+    return list(dict.fromkeys(dois))
 
 
 def parse_dois(html, url, author):
     # Check rest of HTML for DOIs, note that some of these will be references to other papers and not the current paper
     pattern = r"(?:https://doi.org/[^\/])?(10.\d{4,9}/[-._()/:a-zA-Z0-9]+)"
-    # In page order, without any trailing /full
+    # In page order, without publisher additions such as /full
     found = re.findall(pattern, html, re.IGNORECASE)
-    matches = list(dict.fromkeys(match.split("/full")[0] for match in found))
+    matches = list(dict.fromkeys(_strip_additions(match.rstrip(".")) for match in found))
     if matches:
         print_warn(f"MIGHT BE WRONG DOI: {matches}")
         # Check to see if DOI is valid and has author name in the html
@@ -489,26 +579,87 @@ def are_urls_equal(url1, url2):
     return _matches_doi_lookup(parts1, parts2) or _matches_doi_lookup(parts2, parts1)
 
 
+# Words publishers add after a DOI, as a path segment or a file extension
+_PATH_ADDITIONS = re.compile(
+    r"(?:/(?:abstract|epdf|epub|full|fulltext|fulltext\.html|html|meta|pdf|references"
+    r"|summary|suppinfo|xml)|\.(?:abstract|full|pdf)|/)$",
+    re.IGNORECASE,
+)
+# bioRxiv and medRxiv add a version; elsewhere "v1" can be part of the DOI
+_PREPRINT_VERSION = re.compile(r"^(10\.(?:1101|64898)/[\d.]+)v\d+(?:[./].*)?$", re.IGNORECASE)
+# OUP and other Silverchair sites put their article number (and a title) after the DOI
+_SILVERCHAIR_PATH = re.compile(r"/(?:advance-)?article(?:-abstract|-lookup|-pdf)?/doi/")
+_SILVERCHAIR_NUMBER = re.compile(r"^(10\.\d+/.+?)/\d{4,}(?:/.*)?$")
+# A number that may be an article number or part of the DOI
+_TRAILING_NUMBER = re.compile(r"^(10\.\d+/.+?)/(?:\d+|\d{4,}/[^/]+)$")
+
+
+def _strip_additions(doi):
+    """Remove what can only be a publisher's addition, however many are stacked."""
+    while (stripped := _PATH_ADDITIONS.sub("", doi)) != doi:
+        doi = stripped
+    return _PREPRINT_VERSION.sub(r"\1", doi)
+
+
+def _with_and_without_number(doi):
+    match = _TRAILING_NUMBER.match(doi)
+    return [doi, _strip_additions(match.group(1))] if match else [doi]
+
+
+def _doi_candidates_from_url(url):
+    """
+    The DOIs a URL may hold, normalised and longest first. There is more than one only
+    when a trailing number could belong either to the DOI or to the publisher.
+    """
+    if not url:
+        return []
+    # urlsplit, not urlparse, which would cut ";2-X" off the end of a SICI DOI.
+    # Split before decoding, so an encoded "?" or "#" stays in the DOI.
+    parts = urlsplit(url)
+    path = normalize_doi(parts.path)
+    path = re.sub(r";jsessionid=[^/]*", "", path)
+    found = re.search(r"(?<![\d.])10\.\d{4,9}/\S+", path)
+    if found:
+        doi = found.group(0)
+    else:
+        doi = None
+        for key, value in parse_qsl(parts.query):
+            value = normalize_doi(value)
+            prefixed = value.startswith("doi:")
+            value = value.removeprefix("doi:")
+            if (prefixed or key.lower() in ("doi", "id")) and re.match(r"10\.\d{4,9}/\S+$", value):
+                doi = value
+                break
+        if doi is None:
+            return []
+
+    # doi.org paths are the DOI itself
+    if parts.hostname in ("doi.org", "dx.doi.org"):
+        return [doi.rstrip("/")]
+    if _SILVERCHAIR_PATH.search(path) and (match := _SILVERCHAIR_NUMBER.match(doi)):
+        return [_strip_additions(match.group(1))]
+    return _with_and_without_number(_strip_additions(doi))
+
+
 def extract_doi_from_url(url):
-    """Extract DOI from URL."""
-    # Common DOI patterns in URLs
-    patterns = [
-        r"10\.\d{4,9}/[-._;()/:A-Z0-9]+(?![.][a-z]+)",  # Basic DOI pattern
-        r"doi/(?:abs/|full/|pdf/)?([^?#]+)",  # DOI in path
-        r"doi:([^?#/]+/[^?#/]+)",  # DOI with prefix
-    ]
+    """The DOI in a URL, or None if there is none or only a lookup can delimit it."""
+    candidates = _doi_candidates_from_url(url)
+    return candidates[0] if len(candidates) == 1 else None
 
-    for pattern in patterns:
-        matches = re.findall(pattern, url, re.IGNORECASE)
-        if matches:
-            # Take the first match that looks like a valid DOI
-            for match in matches:
-                if isinstance(match, tuple):
-                    match = match[0]
-                if re.match(r"10\.\d{4,9}/[-._;()/:A-Z0-9]+", match):
-                    return match
 
-    return None
+def correct_stored_doi(doi):
+    """
+    Normalise a stored DOI and remove a publisher addition that was saved with it.
+
+    The DOI is only changed if it is not registered and the shorter one is, so a real
+    DOI is never damaged, and nothing changes while doi.org is unreachable.
+    """
+    doi = normalize_doi(doi)
+    shorter = dict.fromkeys(_with_and_without_number(_strip_additions(doi)))
+    shorter.pop(doi, None)
+    if not shorter or _handle_status(doi) is not False:
+        return doi
+    return next((other for other in shorter if _handle_status(other)), doi)
 
 
 @lru_cache(maxsize=1000)
@@ -561,27 +712,41 @@ def has_captcha(html):
 
 
 @lru_cache(maxsize=1000)
-def get_doi_api(doi):
-    if not doi:
-        return None
-
-    domain = "doi.org"
+def _fetch_json(url):
+    """GET a JSON API. Failures raise, so only successful responses are cached."""
+    domain = urlparse(url).hostname
     if domain in last_scraped and time.time() - last_scraped[domain] < 30:
         print_misc(f"Sleeping for 1 second to avoid being blocked by {domain}")
         time.sleep(1)
     last_scraped[domain] = time.time()
 
-    api_url = f"https://doi.org/api/handles/{doi}"
+    resp = requests.get(url, timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_doi_api(doi):
+    if not doi:
+        return None
     try:
-        resp = requests.get(api_url, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
+        return _fetch_json(f"https://doi.org/api/handles/{doi}")
     except requests.HTTPError as err:
         print_error(f"HTTP error {err.response.status_code} for DOI {doi}: {err}")
         return None
     except requests.RequestException as e:
         print_error(f"Request error for DOI {doi}: {e}")
         return None
+
+
+def _handle_status(doi):
+    """True if the DOI is registered, False if it is not, None if that is unknown."""
+    try:
+        _fetch_json(f"https://doi.org/api/handles/{doi}")
+    except requests.HTTPError as err:
+        return False if err.response.status_code == 404 else None
+    except requests.RequestException:
+        return None
+    return True
 
 
 def get_doi_resolved_link(doi):
@@ -623,22 +788,11 @@ def get_doi_link(doi):
     return None
 
 
-@lru_cache(maxsize=1000)
 def get_doi_short_api(doi):
     if not doi:
         return None
-
-    domain = "shortdoi.org"
-    if domain in last_scraped and time.time() - last_scraped[domain] < 30:
-        print_misc(f"Sleeping for 1 second to avoid being blocked by {domain}")
-        time.sleep(1)
-    last_scraped[domain] = time.time()
-
-    short_doi_url = f"https://shortdoi.org/{doi}?format=json"
     try:
-        resp = requests.get(short_doi_url, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
+        return _fetch_json(f"https://shortdoi.org/{doi}?format=json")
     except requests.HTTPError as err:
         print_error(f"HTTP error {err.response.status_code} for short DOI {doi}: {err}")
         return None
@@ -651,9 +805,7 @@ def get_doi_short(doi):
     if not doi:
         return None
     data = get_doi_short_api(doi)
-    if data:
-        return data["ShortDOI"]
-    return None
+    return data.get("ShortDOI") if isinstance(data, dict) else None
 
 
 def get_doi_short_link(doi_short):
