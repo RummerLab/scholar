@@ -197,6 +197,8 @@ def main() -> int:
 
     phase2_ok = 0
     phase2_fail = 0
+    # Try Scholar again: one DOI that always fails must not stop the weekly refresh
+    skip_scholar = False
     if stale_list:
         log.info("Phase 2: revalidating %d DOIs with cache older than 7 days", len(stale_list))
         for i, doi in enumerate(stale_list, 1):

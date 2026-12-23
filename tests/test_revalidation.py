@@ -233,3 +233,36 @@ def test_exit_code_is_zero_for_a_rejected_doi(script, monkeypatch):
     )
 
     assert _run(script) == 0
+
+
+def test_legacy_named_cache_file_is_still_revalidated(script):
+    doi = "10.1002/(sici)1099-0844"
+    path = Path(sc.CACHE_DIR) / "scholar_10.1002_(sici)1099-0844.json"
+    canonical = _put(doi, "scholar", 8)
+    canonical.rename(path)
+    assert path != canonical
+    script.dois = {doi}
+
+    _run(script)
+    assert script.calls["scholar"] == [doi]
+
+    # The refreshed entry counts, not the leftover file
+    _run(script)
+    assert script.calls["scholar"] == []
+
+
+def test_one_doi_that_always_fails_does_not_starve_stale_ones(script, monkeypatch):
+    script.dois = {_doi(1), _doi(2)}
+    _put(_doi(1), "scholar", 1, warning=BLOCKED)
+    _put(_doi(2), "scholar", 8)
+    real = script.fetch_google_scholar_citations
+
+    def scholar(doi, **kwargs):
+        script.blocked = doi == _doi(1)
+        return real(doi, **kwargs)
+
+    monkeypatch.setattr(script, "fetch_google_scholar_citations", scholar)
+
+    _run(script)
+
+    assert script.calls["scholar"] == [_doi(1), _doi(2)]
