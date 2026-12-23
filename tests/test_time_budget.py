@@ -1,10 +1,13 @@
 """An API request must finish within its budget however the upstreams hang (issue 154)."""
 
+import io
 import threading
 from types import SimpleNamespace
 
 import pytest
 import requests
+import requests_cache
+from urllib3 import HTTPResponse
 
 from src import altmetric as am
 from src import crossref as cr
@@ -194,3 +197,52 @@ def test_each_request_gets_its_own_budget(monkeypatch, clock):
     client.get(f"/crossref/{DOI}")
 
     assert budgets[0] is not budgets[1]
+
+
+class _Adapter(requests.adapters.BaseAdapter):
+    """Answer at once, except for ``/hang``, which waits until released."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+        self.released = threading.Event()
+
+    def send(self, request, **_kwargs):
+        self.sent.append(request.url)
+        if request.url.endswith("/hang"):
+            self.released.wait()
+            raise requests.ConnectionError("released")
+        response = requests.Response()
+        response.status_code = 200
+        response.raw = HTTPResponse(body=io.BytesIO(b"page"), status=200, preload_content=False)
+        response.url = request.url
+        response.request = request
+        return response
+
+    def close(self):
+        pass
+
+
+def test_cached_session_works_from_the_budget_thread(monkeypatch, tmp_path, clock):
+    session = requests_cache.CachedSession(str(tmp_path / "http"), backend="sqlite")
+    adapter = _Adapter()
+    session.mount("https://", adapter)
+    budget = time_budget.TimeBudget(60)
+
+    def get(path):
+        return budget.get(session, f"https://upstream.invalid/{path}", timeout=5)
+
+    first = get("page")
+    assert (first.from_cache, get("page").from_cache) == (False, True)
+    am._evict_from_http_cache(session, first)
+    assert get("page").from_cache is False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(time_budget, "_wait", lambda _done, _seconds: False)
+        with pytest.raises(requests.Timeout):
+            get("hang")
+    try:
+        # The abandoned request must not hold up the session
+        assert get("other").text == "page"
+    finally:
+        adapter.released.set()
