@@ -332,6 +332,8 @@ and `/humans.txt`.
 | `/google-citations/<doi>` | GET | Google Scholar citation count for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu |
 | `/crossref/<doi>` | GET | Crossref works API data for a DOI (cached 1 month). 404 if not found |
 
+Clients may cache a DOI response for 1 day, or for 5 minutes when `last_fetched_result` is `error` or `blocked`.
+
 The three DOI endpoints ignore `?refresh=1` and serve from cache as usual, unless the server sets `ALLOW_REFRESH=1`.
 
 ### Environment variables

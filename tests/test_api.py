@@ -380,3 +380,35 @@ def test_zero_or_unavailable_citations_remain_distinct(client, monkeypatch, cita
     assert response.json["citations"] == citations
     if citations is None:
         assert response.json["warning"] == "Scholar blocked"
+
+
+@pytest.mark.parametrize("route", METRIC_ROUTES)
+@pytest.mark.parametrize(
+    "outcome,max_age", [("error", 300), ("blocked", 300), ("success", 86400), (None, 86400)]
+)
+def test_failed_lookups_are_cached_briefly(client, monkeypatch, route, outcome, max_age):
+    doi = "10.1234/stale"
+    common = {
+        "doi": doi,
+        "found": True,
+        "last_fetch": "2026-01-01T00:00:00",
+        "last_fetched_result": outcome,
+    }
+    fetcher, result = {
+        "altmetric": ("fetch_altmetric_score", metrics.AltmetricResult(score=None, **common)),
+        "google-citations": (
+            "fetch_google_scholar_citations",
+            metrics.ScholarCitationsResult(citations=None, **common),
+        ),
+        "crossref": ("fetch_crossref_for_api", metrics.CrossrefResult(data={}, **common)),
+    }[route]
+    monkeypatch.setattr(serve, fetcher, lambda *_a, **_k: result)
+    expected = f"public, max-age={max_age}, must-revalidate"
+
+    response = client.get(f"/{route}/{doi}")
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == expected
+    cached = client.get(f"/{route}/{doi}", headers={"If-None-Match": response.headers["ETag"]})
+    assert cached.status_code == 304
+    for header in ("Cache-Control", "ETag"):
+        assert cached.headers[header] == response.headers[header]
