@@ -30,6 +30,7 @@ from .crossref import (
 from .doi_utils import normalize_doi, plain_title, title_key, titles_match
 from .path_safety import safe_path_under
 from .proxy_config import get_request_proxy_chain, get_request_proxy_chain_summary
+from .time_budget import BudgetExceeded, TimeBudget, get_within, proxy_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -444,7 +445,11 @@ def _parse_scholar_citations(
 
 
 def _scholar_search(
-    query: str, headers: dict, proxies: dict | None, title: str | None = None
+    query: str,
+    headers: dict,
+    proxies: dict | None,
+    title: str | None = None,
+    budget: TimeBudget | None = None,
 ) -> tuple[int | None, bool] | None:
     """
     Run one Google Scholar search and parse the result.
@@ -452,7 +457,14 @@ def _scholar_search(
     or returned a page that is not a search result.
     """
     url = f"{GOOGLE_SCHOLAR_BASE}?hl=en&as_sdt=0%2C5&q={quote(query)}&btnG="
-    resp = _scholar_session.get(url, headers=headers, timeout=30, proxies=proxies)
+    resp = get_within(
+        budget,
+        _scholar_session,
+        url,
+        headers=headers,
+        timeout=proxy_timeout(budget),
+        proxies=proxies,
+    )
     if not resp.ok:
         logger.warning(
             "Google Scholar search failed (%s) for query: %.60s", resp.status_code, query
@@ -478,11 +490,12 @@ def _scholar_search(
 
 
 def _scholar_search_with_proxy_retries(
-    query: str, headers: dict, title: str | None = None
+    query: str, headers: dict, title: str | None = None, budget: TimeBudget | None = None
 ) -> tuple[int | None, bool] | None:
     """
     Try Google Scholar search: Tor proxy first (up to 3 attempts, same proxy),
     then each SOCKS5 proxy in turn. Returns first successful result or None.
+    Raises BudgetExceeded when time runs out, which is not evidence of a block.
     """
     proxies_list = get_request_proxy_chain()
     chain_summary = get_request_proxy_chain_summary()
@@ -495,10 +508,12 @@ def _scholar_search_with_proxy_retries(
     got_http_response = False  # True if any attempt got HTTP (even blocked/non-200)
     for proxies in proxies_list:
         try:
-            result = _scholar_search(query, headers, proxies, title)
+            result = _scholar_search(query, headers, proxies, title, budget)
             got_http_response = True
             if result is not None:
                 return result
+        except BudgetExceeded:
+            raise
         except requests.RequestException as e:
             last_e = e
             logger.debug("Scholar search failed with proxy: %s", e)
@@ -582,18 +597,22 @@ def _has_crossref_data(cached: dict | None) -> bool:
     return bool(cached and cached.get("found") and cached.get("data"))
 
 
-def _request_crossref(doi: str, force_refresh: bool) -> dict | None:
+def _request_crossref(
+    doi: str, force_refresh: bool, budget: TimeBudget | None = None
+) -> dict | None:
     """
     Return a usable Crossref works response, or None if Crossref does not have the DOI.
     Raises CrossrefUnavailableError for anything else, so callers keep cached data.
     """
-    raw = get_crossref_works_response(doi, force_refresh=force_refresh)
+    raw = get_crossref_works_response(doi, force_refresh=force_refresh, budget=budget)
     if raw is not None and (raw.get("status") != "ok" or not raw.get("message")):
         raise CrossrefUnavailableError("Crossref returned no data or non-OK status")
     return raw
 
 
-def get_crossref_metadata_cached(doi: str, force_refresh: bool = False) -> CrossrefResponse | None:
+def get_crossref_metadata_cached(
+    doi: str, force_refresh: bool = False, budget: TimeBudget | None = None
+) -> CrossrefResponse | None:
     """
     Get Crossref metadata (authors, title, etc.) for a DOI using the shared 1-month file cache.
     Used by Altmetric and Google Scholar so they reuse the same Crossref data as the /crossref
@@ -613,7 +632,7 @@ def get_crossref_metadata_cached(doi: str, force_refresh: bool = False) -> Cross
             return None
 
     try:
-        raw = _request_crossref(doi, force_refresh)
+        raw = _request_crossref(doi, force_refresh, budget)
     except CrossrefUnavailableError:
         if _has_crossref_data(cached):
             return crossref_response_from_message(cached["data"].get("message"))
@@ -629,10 +648,10 @@ def get_crossref_metadata_cached(doi: str, force_refresh: bool = False) -> Cross
     return crossref_response_from_message(raw["message"])
 
 
-def _recheck_crossref(doi: str) -> CrossrefResponse | None:
+def _recheck_crossref(doi: str, budget: TimeBudget | None = None) -> CrossrefResponse | None:
     """Re-read metadata for a cached allowlist rejection; an outage leaves the rejection."""
     try:
-        return get_crossref_metadata_cached(doi)
+        return get_crossref_metadata_cached(doi, budget=budget)
     except CrossrefUnavailableError:
         return None
 
@@ -721,7 +740,9 @@ def _altmetric_without_crossref(
     return _keep_previous_altmetric(doi, cached, _CROSSREF_UNAVAILABLE_WARNING, refetch=refetch)
 
 
-def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricResult:
+def fetch_altmetric_score(
+    doi: str, force_refresh: bool = False, budget: TimeBudget | None = None
+) -> AltmetricResult:
     """
     Fetch Altmetric data for a DOI. Cached for 2 weeks.
     Returns found=False (401) if Crossref does not list Rummer, Bergseth, or Wu.
@@ -733,7 +754,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
     if not force_refresh and cached is not None and not expired:
         # If we have a cached 401, re-check Crossref; author may have been added or cache was stale
         if cached.get("found") is False and cached.get("error_reason") == "Author not in allowlist":
-            crossref_recheck = _recheck_crossref(doi)
+            crossref_recheck = _recheck_crossref(doi, budget)
             if crossref_recheck and _authors_contain_allowed(
                 crossref_recheck.authors, crossref_recheck.author_families
             ):
@@ -764,7 +785,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
 
     # Crossref (from shared 1-month cache): verify allowed author before fetching
     try:
-        crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh)
+        crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh, budget=budget)
     except CrossrefUnavailableError:
         return _altmetric_without_crossref(doi, cached, refetch=force_refresh)
     if not crossref or not _authors_contain_allowed(crossref.authors, crossref.author_families):
@@ -804,7 +825,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
 
     refetch = force_refresh or bool(cached and cached.get("refetch"))
     try:
-        details = fetch_altmetric_details(doi, force_refresh=refetch)
+        details = fetch_altmetric_details(doi, force_refresh=refetch, budget=budget)
     except AltmetricUnavailableError as e:
         logger.warning("Altmetric fetch failed for DOI %s: %s", doi, e)
         return _keep_previous_altmetric(
@@ -905,7 +926,9 @@ def _scholar_without_crossref(doi: str, cached: dict | None) -> ScholarCitations
     return _keep_previous_scholar(doi, cached, FETCH_RESULT_ERROR, _CROSSREF_UNAVAILABLE_WARNING)
 
 
-def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> ScholarCitationsResult:
+def fetch_google_scholar_citations(
+    doi: str, force_refresh: bool = False, budget: TimeBudget | None = None
+) -> ScholarCitationsResult:
     """
     Fetch Google Scholar citation count for a DOI. Cached for 2 weeks.
     Searches by DOI first; if the article is not among the results, searches by title.
@@ -921,7 +944,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
             and cached.get("error_reason")
             and "allowlist" in (cached.get("error_reason") or "")
         ):
-            crossref_recheck = _recheck_crossref(doi)
+            crossref_recheck = _recheck_crossref(doi, budget)
             if crossref_recheck and _authors_contain_allowed(
                 crossref_recheck.authors, crossref_recheck.author_families
             ):
@@ -951,7 +974,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
 
     # Crossref (from shared 1-month cache): verify allowed author and get title for fallback
     try:
-        crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh)
+        crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh, budget=budget)
     except CrossrefUnavailableError:
         return _scholar_without_crossref(doi, cached)
     if not crossref or not _authors_contain_allowed(crossref.authors, crossref.author_families):
@@ -996,11 +1019,20 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
 
     title = plain_title(crossref.title or "") or None
     blocked = "Google Scholar blocked requests on all proxies (CAPTCHA/IP block)"
-    # 1. Search by DOI (try each proxy in turn if one is offline or blocked)
-    result = _scholar_search_with_proxy_retries(doi, headers, title)
-    # 2. If the article was not among the DOI results, search by publication title
-    if result is not None and result[0] is None and title:
-        result = _scholar_search_with_proxy_retries(title, headers, title)
+    try:
+        # 1. Search by DOI (try each proxy in turn if one is offline or blocked)
+        result = _scholar_search_with_proxy_retries(doi, headers, title, budget)
+        # 2. If the article was not among the DOI results, search by publication title
+        if result is not None and result[0] is None and title:
+            result = _scholar_search_with_proxy_retries(title, headers, title, budget)
+    except BudgetExceeded as e:
+        logger.warning("Google Scholar lookup ran out of time for DOI %s: %s", doi, e)
+        return _keep_previous_scholar(
+            doi,
+            cached,
+            FETCH_RESULT_ERROR,
+            "Google Scholar lookup ran out of time; any citation count is from an earlier lookup",
+        )
 
     if result is None:
         # Scholar blocked on all proxies; Crossref already passed so found=True
@@ -1038,7 +1070,9 @@ class CrossrefResult:
     error_reason: str | None = None
 
 
-def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefResult:
+def fetch_crossref_for_api(
+    doi: str, force_refresh: bool = False, budget: TimeBudget | None = None
+) -> CrossrefResult:
     """
     Fetch Crossref works API data for a DOI. Cached for 1 month.
     Returns the full API response (status, message-type, message) for the /crossref/<doi> endpoint.
@@ -1056,7 +1090,7 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
             error_reason=cached.get("error_reason"),
         )
     try:
-        raw = _request_crossref(doi, force_refresh)
+        raw = _request_crossref(doi, force_refresh, budget)
         result_code = FETCH_RESULT_NOT_FOUND
         cache_seconds = CACHE_SECONDS_CROSSREF
     except CrossrefUnavailableError:

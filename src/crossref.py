@@ -23,6 +23,7 @@ import requests_cache
 from .doi_utils import normalize_doi, title_key, titles_match
 from .logger import print_warn
 from .path_safety import safe_path_under
+from .time_budget import TimeBudget, get_within
 
 logger = logging.getLogger(__name__)
 
@@ -332,7 +333,9 @@ def fetch_crossref_details(doi: str, force_refresh: bool = False) -> CrossrefRes
     return crossref_response_from_message(message)
 
 
-def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict | None:
+def get_crossref_works_response(
+    doi: str, force_refresh: bool = False, budget: TimeBudget | None = None
+) -> dict | None:
     """
     Fetch the raw Crossref works API response for a DOI.
     Returns the full JSON body (status, message-type, message), or None if Crossref
@@ -349,7 +352,14 @@ def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict |
             "Accept": "application/json",
         }
         # Not requests.get: src.cache_config patches it to serve cached responses.
-        resp = _crossref_session.get(url, headers=headers, timeout=30, force_refresh=force_refresh)
+        resp = get_within(
+            budget,
+            _crossref_session,
+            url,
+            headers=headers,
+            timeout=30,
+            force_refresh=force_refresh,
+        )
         if not resp.ok:
             logger.warning(
                 "Crossref works API failed for DOI %s: HTTP %s %s",

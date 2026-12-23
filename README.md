@@ -241,6 +241,7 @@ Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy 
 - `src/config.py` – Config loaded from `.env`
 - `src/retry.py` – Retry decorator with exponential backoff
 - `src/logging_config.py` – Structured logging (text or JSON)
+- `src/time_budget.py` – Overall time limit for the upstream requests of one API request
 
 Output JSON includes `schema_version`, `last_fetched`, and `_last_successful_*_index` for resume support.
 
@@ -343,6 +344,8 @@ and `/humans.txt`.
 Clients may cache a DOI response for 1 day, or for 5 minutes when `last_fetched_result` is `error` or `blocked`.
 
 The three DOI endpoints ignore `?refresh=1` and serve from cache as usual, unless the server sets `ALLOW_REFRESH=1`.
+
+A DOI request has 60 seconds for all of its upstream lookups (Crossref, Altmetric, Google Scholar and every proxy attempt), and each proxy attempt is limited to 10 seconds, so hung upstreams cannot outlast Gunicorn's 120-second worker timeout. When the time runs out, previously cached data is served as after any other failed lookup, and the daily revalidation job, which has no overall limit and allows 30 seconds per attempt, retries it.
 
 ### Environment variables
 

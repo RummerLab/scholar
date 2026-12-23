@@ -20,6 +20,7 @@ from .scholar_citations import (
     fetch_crossref_for_api,
     fetch_google_scholar_citations,
 )
+from .time_budget import TimeBudget
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,8 @@ SCHOLAR_DATA_DIR_ABS = os.path.abspath(SCHOLAR_DATA_DIR)
 DOI_CACHE_MAX_AGE = 86400  # 1 day
 # Failed or blocked lookups: absorbs bursts, but clients see a recovery within minutes
 DOI_FAILED_CACHE_MAX_AGE = 300
+# Seconds for all the upstream requests behind one DOI request; Gunicorn kills a worker at 120
+DOI_REQUEST_BUDGET_SECONDS = 60
 
 
 def _validated_scholar_id(scholar_id: str) -> str | None:
@@ -305,7 +308,11 @@ def _doi_response(
         resp = jsonify({"error": err})
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
-    result = fetch(normalized_doi, force_refresh=_force_refresh_requested())
+    result = fetch(
+        normalized_doi,
+        force_refresh=_force_refresh_requested(),
+        budget=TimeBudget(DOI_REQUEST_BUDGET_SECONDS),
+    )
     if not result.found:
         log_failure(result)
         body = {"error": failure_error}
