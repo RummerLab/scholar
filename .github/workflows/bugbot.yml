@@ -22,13 +22,20 @@ permissions:
 jobs:
   bugbot:
     runs-on: ubuntu-latest
-    if: github.actor != 'dependabot[bot]'
+    # Fork and Dependabot PRs get no secrets, so skip rather than fail them.
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
         with:
           # Full history enables BugBot's git-history lens (detects silently undone fixes)
           fetch-depth: 0
+
+      - name: Record review start time
+        id: start
+        run: echo "at=$(date -u -d '1 minute ago' +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Run Claude BugBot
         uses: rekpero/claude-bugbot-github-action@v1.0.14
@@ -39,3 +46,42 @@ jobs:
           # model: sonnet
           # max-budget: '1.00'
           # github-token: ${{ secrets.GH_PAT }}  # PAT with repo scope if thread resolve fails
+
+      # The action exits 0 even when the analysis fails and has no output or input
+      # to change that, so check for what a real run leaves behind.
+      - name: Fail if the review did not run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          STARTED: ${{ steps.start.outputs.at }}
+        run: |
+          mine='.user.login == "github-actions[bot]" and ((.body // "") | contains("Claude BugBot Analysis"))'
+          review=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
+            --jq ".[] | select($mine and .commit_id == env.HEAD_SHA and .submitted_at >= env.STARTED) | .id")
+          # The action posts a plain comment instead if GitHub rejects the review.
+          comment=$(gh api --paginate "repos/$REPO/issues/$PR/comments?since=$STARTED" \
+            --jq ".[] | select($mine and .created_at >= env.STARTED) | .id")
+          if [ -n "$review$comment" ]; then
+            echo 'BugBot posted its review.'
+            exit 0
+          fi
+
+          # Nothing was posted. Check the credential first; output is discarded on purpose.
+          if ! (cd "$RUNNER_TEMP" && timeout 60 claude -p 'Reply with the single word: ok' \
+              --model sonnet --max-turns 1 >/dev/null 2>&1); then
+            echo '::error::BugBot did not review this PR: Claude authentication check failed. The repository owner should run `claude setup-token` and replace the CLAUDE_SETUP_TOKEN secret. An API outage or usage limit can also cause this.'
+            exit 1
+          fi
+
+          # The action posts nothing when no file is left after it drops .github/.
+          reviewable=$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
+            --jq '.[] | select(.patch != null and (.filename | startswith(".github/") | not)) | .filename')
+          if [ -z "$reviewable" ]; then
+            echo '::notice::BugBot had nothing to review: it ignores .github/ and files without a text diff.'
+            exit 0
+          fi
+          echo '::error::BugBot did not post a review. See the "Run Claude BugBot" step log for the cause.'
+          exit 1
