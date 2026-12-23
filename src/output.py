@@ -32,6 +32,11 @@ def _require_author_json_path(scholar_id: str, data_dir: str) -> Path:
     return path
 
 
+def checkpoint_path_by_id(scholar_id: str, data_dir: str) -> Path:
+    """Path of the unfinished-scrape file; not ``.json``, so the API never lists or serves it."""
+    return _require_author_json_path(scholar_id, data_dir).with_suffix(".checkpoint")
+
+
 def load_author(path: str | os.PathLike[str]) -> dict[str, Any] | None:
     """Load author data from JSON file. Returns None if file does not exist or is invalid."""
     if not os.path.isfile(path):
@@ -91,17 +96,3 @@ def is_fresh(last_fetched: str | None, fresh_seconds: int) -> bool:
         return 0 <= age <= fresh_seconds
     except (ValueError, TypeError):
         return False
-
-
-def get_last_successful_indices(data: dict[str, Any]) -> dict[str, int]:
-    """Extract last successful indices for resume support."""
-    return {
-        "coauthor": data.get("_last_successful_coauthor_index", -1),
-        "publication": data.get("_last_successful_publication_index", -1),
-    }
-
-
-def set_last_successful_index(author: dict[str, Any], phase: str, index: int) -> None:
-    """Store last successful index for resume support."""
-    key = f"_last_successful_{phase}_index"
-    author[key] = index

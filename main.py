@@ -2,20 +2,36 @@
 """Orchestrate scholar data fetch: author, coauthors, publications, DOI, impact factor."""
 
 import argparse
+import logging
 import sys
+import time
+from datetime import datetime
+from typing import Callable
 
 import src.cache_config  # noqa: F401 - configure HTTP cache before any requests
+from src import journal_impact_factor
+from src.checkpoint import Checkpoint
 from src.config import Config
 from src.doi_resolver import resolve_doi_for_publication
 from src.logging_config import setup_logging
-from src.output import (
-    is_fresh,
-    load_author_by_id,
-    save_author_by_id,
-    set_last_successful_index,
+from src.output import checkpoint_path_by_id, is_fresh, load_author_by_id, save_author_by_id
+from src.publication_merge import (
+    is_suspicious_shrink,
+    match_previous,
+    unique_publications,
+    with_listing_fields,
 )
-from src.scholar_fetcher import fetch_full_author
+from src.scholar_fetcher import fetch_profile, fill_coauthor, fill_publication
 from src.standardise import standardise_authors
+
+log = logging.getLogger(__name__)
+
+_DOI_FIELDS = ("doi", "doi_link", "doi_short", "doi_short_link", "doi_resolved_link")
+
+
+def _journal_name(bib: dict) -> str:
+    journal = str(bib.get("journal") or "").strip().lower()
+    return "" if journal == "null" else journal
 
 
 def _journal_is_symposium_or_conference(journal: str) -> bool:
@@ -23,152 +39,218 @@ def _journal_is_symposium_or_conference(journal: str) -> bool:
     return any(x in j for x in ["symposium", "conference", "workshop", "annual meeting"])
 
 
-def _enrich_publication(
-    pub: dict,
-    author_name: str,
-    journal_impact_factor_dic: dict[str, str],
-    previous_pub: dict | None,
-) -> None:
-    """Add standardised authors, DOI, and impact factor to a publication."""
+def _enrich_publication(pub: dict, author_name: str, previous_pub: dict | None) -> dict:
+    """Add standardised authors and DOI fields to a freshly filled publication."""
     bib = pub.setdefault("bib", {})
-    journal_name = (bib.get("journal") or "").strip().lower()
-    if journal_name == "null":
-        journal_name = ""
 
-    if _journal_is_symposium_or_conference(journal_name):
-        pub["doi"] = ""
-        pub["doi_link"] = ""
-        pub["doi_short"] = ""
-        pub["doi_short_link"] = ""
-        pub["doi_resolved_link"] = ""
-        bib["impact_factor"] = ""
-        return
-
-    pub_title = bib.get("title", "")
-    pub_url = pub.get("pub_url", "")
-    author_last = author_name.split()[-1] if author_name else ""
+    if _journal_is_symposium_or_conference(_journal_name(bib)):
+        pub.update(dict.fromkeys(_DOI_FIELDS, ""))
+        return pub
 
     prev = previous_pub or {}
-    prev_doi = prev.get("doi") or ""
-    prev_link = prev.get("doi_link") or ""
-    prev_short = prev.get("doi_short") or ""
-    prev_short_link = prev.get("doi_short_link") or ""
-    prev_resolved = prev.get("doi_resolved_link") or ""
-
-    if prev_doi or prev_link:
-        doi_res = {
-            "doi": prev_doi or pub.get("doi", ""),
-            "doi_link": prev_link or pub.get("doi_link", ""),
-            "doi_short": prev_short or pub.get("doi_short", ""),
-            "doi_short_link": prev_short_link or pub.get("doi_short_link", ""),
-            "doi_resolved_link": prev_resolved or "",
-        }
+    if prev.get("doi") or prev.get("doi_link"):
+        # Resolved before: never look it up again.
+        doi_res = {key: prev.get(key) or pub.get(key, "") for key in _DOI_FIELDS}
     else:
         try:
             doi_res = resolve_doi_for_publication(
-                pub_url,
-                pub_title,
-                author_last,
-                previous_doi=None,
-                previous_doi_link=None,
-                previous_doi_short=None,
-                previous_doi_short_link=None,
+                pub.get("pub_url", ""),
+                bib.get("title", ""),
+                author_name.split()[-1] if author_name else "",
             )
-        except Exception:
-            doi_res = {
-                "doi": "",
-                "doi_link": "",
-                "doi_short": "",
-                "doi_short_link": "",
-                "doi_resolved_link": "",
-            }
+        except Exception as e:
+            log.warning("DOI resolution failed for %s: %s", bib.get("title"), e)
+            doi_res = {}
 
-    pub["doi"] = doi_res.get("doi", "") or ""
-    pub["doi_link"] = doi_res.get("doi_link", "") or ""
-    pub["doi_short"] = doi_res.get("doi_short", "") or ""
-    pub["doi_short_link"] = doi_res.get("doi_short_link", "") or ""
-    pub["doi_resolved_link"] = doi_res.get("doi_resolved_link", "") or ""
+    pub.update({key: doi_res.get(key) or "" for key in _DOI_FIELDS})
+    bib["authors_standardised"] = standardise_authors(bib.get("author", ""))
+    return pub
 
-    authors = bib.get("author", "")
-    bib["authors_standardised"] = standardise_authors(authors)
 
-    if journal_name:
-        if journal_name in journal_impact_factor_dic:
-            bib["impact_factor"] = journal_impact_factor_dic[journal_name]
-        else:
-            from src.journal_impact_factor import add_impact_factor
+def _stored_impact_factors(publications: list) -> dict[str, str]:
+    """Impact factors already in the served file, for when the sheet cannot be read."""
+    stored = {}
+    for pub in publications:
+        bib = pub.get("bib") or {}
+        if _journal_name(bib) and bib.get("impact_factor"):
+            stored[_journal_name(bib)] = bib["impact_factor"]
+    return stored
 
-            add_impact_factor(journal_name, "")
+
+def _apply_impact_factors(publications: list, previous_pubs: list) -> None:
+    """Set ``bib.impact_factor``, adding journals the sheet does not know about yet."""
+    try:
+        sheet = journal_impact_factor.load_impact_factor()
+    except Exception as e:
+        log.warning("Could not load impact factors: %s", e)
+        sheet = {}
+    log.info("Loaded %d impact factors", len(sheet))
+    factors = dict(sheet) or _stored_impact_factors(previous_pubs)
+
+    for pub in publications:
+        bib = pub.setdefault("bib", {})
+        journal = _journal_name(bib)
+        if _journal_is_symposium_or_conference(journal):
             bib["impact_factor"] = ""
+        elif journal:
+            if sheet and journal not in factors:
+                try:
+                    journal_impact_factor.add_impact_factor(journal, "")
+                except Exception as e:
+                    log.warning("Could not add %s to the impact factor sheet: %s", journal, e)
+                factors[journal] = ""  # add each journal once
+            bib["impact_factor"] = factors.get(journal, "")
+
+
+def _collect(
+    section: str,
+    listing: list[dict],
+    id_key: str,
+    fill: Callable[[dict, dict | None], dict],
+    previous: list[dict | None],
+    checkpoint: Checkpoint,
+    delay: float,
+) -> tuple[list[dict], int]:
+    """Return one record per listing entry, and how many could not be fetched.
+
+    A failed entry keeps its stored record (or stays as listed) and is not
+    checkpointed, so the next run tries it again.
+    """
+    records, failed = [], 0
+    for number, (item, prev) in enumerate(zip(listing, previous), start=1):
+        key = item.get(id_key)
+        done = checkpoint.get(section, key)
+        if done is not None:
+            records.append(with_listing_fields(done, item))
+            continue
+        label = item.get("name") or (item.get("bib") or {}).get("title")
+        log.info("Fetching %s %d/%d: %s", section, number, len(listing), label)
+        try:
+            record = fill(item, prev)
+        except Exception as e:
+            log.warning("Could not fetch %s: %s", label, e)
+            failed += 1
+            if prev is not None:
+                record = with_listing_fields(prev, item)
+            elif section == "publications":
+                record = {**item, **dict.fromkeys(_DOI_FIELDS, "")}
+            else:
+                record = item
+            records.append(record)
+        else:
+            records.append(record)
+            checkpoint.put(section, key, record)
+        time.sleep(delay)
+    return records, failed
+
+
+def _scrape(config: Config, previous: dict) -> int:
+    """Fetch everything, then publish once. Returns the exit code."""
+    scholar_id, data_dir = config.scholar_id, config.scholar_data_dir
+    started_at = datetime.now().isoformat()
+    published_at = previous.get("last_fetched")
+    checkpoint = Checkpoint(checkpoint_path_by_id(scholar_id, data_dir), started_at, published_at)
+
+    log.info("Fetching author profile (may encounter CAPTCHA in Docker)")
+    try:
+        author = fetch_profile(scholar_id)
+    except Exception as e:
+        log.exception("Fetch failed: %s", e)
+        return 1
+
+    listing = unique_publications(author.get("publications"))
+    previous_pubs = unique_publications(previous.get("publications"))
+    if is_suspicious_shrink(len(previous_pubs), len(listing)):
+        if not config.allow_publication_shrink:
+            log.error(
+                "Scholar listed %d publications but %d are stored; keeping the stored data. "
+                "If the removals are real, run once with ALLOW_PUBLICATION_SHRINK=1.",
+                len(listing),
+                len(previous_pubs),
+            )
+            return 1
+
+    def fill_pub(item: dict, prev: dict | None) -> dict:
+        return _enrich_publication(fill_publication(item), author.get("name", ""), prev)
+
+    # Publications first: coauthor profiles are large and matter less.
+    publications, failed_pubs = _collect(
+        "publications",
+        listing,
+        "author_pub_id",
+        fill_pub,
+        match_previous(listing, previous.get("publications")),
+        checkpoint,
+        config.publication_delay_seconds,
+    )
+
+    coauthors = author.get("coauthors", [])
+    stored = {c.get("scholar_id"): c for c in previous.get("coauthors") or []}
+    failed_coauthors = 0
+    if is_suspicious_shrink(len(stored), len(coauthors)) and not config.allow_publication_shrink:
+        log.warning("Coauthor list looks truncated; keeping the stored one")
+        coauthors = previous["coauthors"]
+    else:
+        coauthors, failed_coauthors = _collect(
+            "coauthors",
+            coauthors,
+            "scholar_id",
+            lambda item, prev: fill_coauthor(item),
+            [stored.get(c.get("scholar_id")) for c in coauthors],
+            checkpoint,
+            config.coauthor_delay_seconds,
+        )
+
+    _apply_impact_factors(publications, previous_pubs)
+    author["publications"] = publications
+    author["coauthors"] = coauthors
+
+    largely_failed = failed_pubs * 2 > len(publications) or failed_coauthors * 2 > len(coauthors)
+    log.info(
+        "%d of %d publications and %d of %d coauthors could not be fetched",
+        failed_pubs,
+        len(publications),
+        failed_coauthors,
+        len(coauthors),
+    )
+    if largely_failed and not previous.get("publications"):
+        log.error("Most fetches failed and there is no stored data; nothing published")
+        return 1
+
+    # The start time, so a long run does not make tomorrow's run look unnecessary.
+    # A largely failed run is not a completed one and keeps the old value.
+    last_fetched = published_at if largely_failed else started_at
+    if last_fetched:
+        author["last_fetched"] = last_fetched
+    out_path = save_author_by_id(author, scholar_id, data_dir, bump_last_fetched=False)
+    log.info("Author data written to %s", out_path)
+    if largely_failed:
+        log.error("Most fetches failed; the next run will retry them")
+        return 1
+    checkpoint.delete()
+    return 0
 
 
 def run(scholar_id: str, config: Config | None = None) -> int:
     """Run the full scholar fetch pipeline. Returns exit code."""
-    import logging
-
-    log = logging.getLogger(__name__)
     if config is None:
         config = Config(scholar_id=scholar_id)
 
-    from src.journal_impact_factor import load_impact_factor
-
-    journal_impact_factor_dic = load_impact_factor()
-    log.info("Loaded %d impact factors", len(journal_impact_factor_dic))
-
-    data_dir = config.scholar_data_dir
     try:
-        previous = load_author_by_id(scholar_id, data_dir)
+        previous = load_author_by_id(scholar_id, config.scholar_data_dir)
     except ValueError as e:
         log.error("%s", e)
         return 1
-    if previous:
+    if not isinstance(previous, dict):
+        previous = {}
+    else:
         log.info("Loaded previous data for %s", scholar_id)
 
-    if is_fresh(previous.get("last_fetched") if previous else None, config.fresh_data_seconds):
-        log.info(
-            "Data is fresh (within %ds). Skipping fetch.",
-            config.fresh_data_seconds,
-        )
+    if is_fresh(previous.get("last_fetched"), config.fresh_data_seconds):
+        log.info("Data is fresh (within %ds). Skipping fetch.", config.fresh_data_seconds)
         return 0
 
-    log.info("Fetching author profile (may encounter CAPTCHA in Docker)")
-    prev_pubs = (previous or {}).get("publications", [])
-
-    def on_coauthor_save(author: dict, idx: int, total: int) -> None:
-        set_last_successful_index(author, "coauthor", idx - 1)
-        save_author_by_id(author, scholar_id, data_dir)
-
-    def on_publication_save(author: dict, idx: int, total: int) -> None:
-        set_last_successful_index(author, "publication", idx - 1)
-        save_author_by_id(author, scholar_id, data_dir)
-
-    try:
-        author = fetch_full_author(
-            config.scholar_id,
-            previous,
-            config.coauthor_delay_seconds,
-            config.publication_delay_seconds,
-            on_coauthor_filled=on_coauthor_save,
-            on_publication_filled=on_publication_save,
-        )
-    except (ValueError, Exception) as e:
-        log.exception("Fetch failed: %s", e)
-        return 1
-
-    for i, pub in enumerate(author["publications"]):
-        prev_pub = prev_pubs[i] if i < len(prev_pubs) else None
-        _enrich_publication(
-            pub,
-            author.get("name", ""),
-            journal_impact_factor_dic,
-            prev_pub,
-        )
-        set_last_successful_index(author, "publication", i)
-        save_author_by_id(author, scholar_id, data_dir)
-
-    out_path = save_author_by_id(author, scholar_id, data_dir)
-    log.info("Author data written to %s", out_path)
-    return 0
+    return _scrape(config, previous)
 
 
 def main() -> None:

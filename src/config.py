@@ -26,6 +26,10 @@ class Config:
     fresh_data_seconds: int = field(
         default_factory=lambda: int(os.environ.get("FRESH_DATA_SECONDS", 60 * 60 * 24 * 7))
     )
+    # Accept a publication list that lost a large share of its entries (normally rejected)
+    allow_publication_shrink: bool = field(
+        default_factory=lambda: os.environ.get("ALLOW_PUBLICATION_SHRINK") == "1"
+    )
     # Retries for scholarly / API calls
     max_retries: int = field(default_factory=lambda: int(os.environ.get("MAX_RETRIES", 3)))
     retry_base_delay_seconds: float = field(
