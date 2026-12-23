@@ -6,18 +6,20 @@ Rummer, Bergseth, or Wu are authors; returns 401 if not. No page-content
 author check after fetching.
 """
 
+import html
 import json
 import logging
 import os
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 import requests
 import requests.adapters
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from .altmetric import AltmetricUnavailableError, fetch_altmetric_details
 from .atomic_json import write_json_atomic
@@ -200,20 +202,37 @@ def _doi_from_cache_file_or_name(path: Path, name: str, expected_prefix: str) ->
     return _doi_from_cache_filename(name, expected_prefix)
 
 
+_NAME_TOKEN_RE = re.compile(r"[^\W\d_]+(?:[-\u2010'’][^\W\d_]+)*")
+_NAME_SUFFIXES = frozenset({"jr", "sr", "phd"})
+_ALLOWED_SURNAMES = frozenset(a.casefold() for a in ALLOWED_AUTHORS)
+
+
+def _is_initials(token: str) -> bool:
+    """True for "J" or "JL" as in "Rummer JL"; an all-capitals allowed surname is not."""
+    return len(token) <= 3 and token.isupper() and token.casefold() not in _ALLOWED_SURNAMES
+
+
+def _has_allowed_surname(name: str) -> bool:
+    """
+    True if the surname in ``name`` is exactly an allowed one, or has it as a hyphenated part.
+    The surname is the last word before a comma or before trailing initials and suffixes.
+    """
+    # NFC keeps an accented letter in one piece, so "Wü" is not read as "Wu"
+    tokens = _NAME_TOKEN_RE.findall(unicodedata.normalize("NFC", name).split(",")[0])
+    while len(tokens) > 1 and (_is_initials(tokens[-1]) or tokens[-1].casefold() in _NAME_SUFFIXES):
+        tokens.pop()
+    if not tokens:
+        return False
+    return not _ALLOWED_SURNAMES.isdisjoint(re.split(r"[-\u2010]", tokens[-1].casefold()))
+
+
 def _authors_contain_allowed(
     authors: list[str] | None,
     author_families: list[str] | None = None,
 ) -> bool:
-    """Return True if any author family name is Rummer, Bergseth, or Wu (or contained in full names)."""
-    # Prefer explicit family names from Crossref (e.g. "Wu" from author[].family)
-    if author_families:
-        combined_families = " ".join(author_families).lower()
-        if any(a.lower() in combined_families for a in ALLOWED_AUTHORS):
-            return True
-    if not authors:
-        return False
-    combined = " ".join(authors).lower()
-    return any(a.lower() in combined for a in ALLOWED_AUTHORS)
+    """Return True if any author's surname is Rummer, Bergseth, or Wu."""
+    # Crossref family names are surnames already; full names are parsed
+    return any(map(_has_allowed_surname, [*(author_families or []), *(authors or [])]))
 
 
 def _read_cache(doi: str, prefix: str) -> tuple[dict | None, bool]:
@@ -224,6 +243,9 @@ def _read_cache(doi: str, prefix: str) -> tuple[dict | None, bool]:
     try:
         data = _read_cache_json_object(p)
         if data is None:
+            return None, True
+        # Different DOIs can share a filename (a/b and a_b); older entries have no doi
+        if _normalized_doi_from_cache_data(data) not in (None, normalize_doi(doi)):
             return None, True
         exp_dt = _parse_cache_datetime(data.get("expires_at"))
         if exp_dt is None:
@@ -297,59 +319,52 @@ def list_cached_dois_with_warning(
     return dois
 
 
-def touch_scholar_cache(doi: str) -> bool:
-    """
-    Update fetched_at (and expires_at) in the scholar cache file to now.
-    Used when revalidation runs but Scholar is skipped (blocked) so that
-    last_fetch reflects "last run" rather than the previous fetch date.
-    Returns True if the cache file was updated, False if no file exists.
-    """
-    doi = normalize_doi(doi)
-    p = _doi_metrics_cache_file(doi, "scholar")
-    if p is None or not p.is_file():
-        return False
-    data = _read_cache_json_object(p)
-    if data is None:
-        return False
-    now = datetime.now()
-    ttl = CACHE_SECONDS_BLOCKED_OR_WARNING if data.get("warning") else CACHE_SECONDS
-    data["fetched_at"] = now.isoformat()
-    data["expires_at"] = (now + timedelta(seconds=ttl)).isoformat()
-    try:
-        write_json_atomic(p, data)
-    except OSError:
-        return False
-    return True
-
-
 def list_cached_successful_dois_older_than(seconds: int) -> set[str]:
-    """Return DOIs that have successful scholar/altmetric cache (found=True, no warning) older than given seconds."""
+    """
+    Return DOIs whose successful Scholar cache (found=True, no warning) is older than given seconds.
+    Altmetric entries are not considered: they expire on their own schedule.
+    """
     dois: set[str] = set()
     if not os.path.isdir(CACHE_DIR):
         return dois
-    for prefix in ("scholar_", "altmetric_"):
-        for name in os.listdir(CACHE_DIR):
-            if not name.startswith(prefix) or not name.endswith(".json"):
-                continue
-            p = _listdir_cache_json_path(name)
-            if p is None:
-                continue
-            try:
-                data = _read_cache_json_object(p)
-                if data is None:
-                    continue
-                doi = _normalized_doi_from_cache_data(data)
-                if not data.get("found") or not doi or data.get("warning"):
-                    continue
-                fetched_dt = _parse_cache_datetime(data.get("fetched_at"))
-                if fetched_dt is None:
-                    continue
-                age_seconds = _now_for_comparison(fetched_dt).timestamp() - fetched_dt.timestamp()
-                if age_seconds >= seconds:
-                    dois.add(doi)
-            except (OSError, TypeError):
-                continue
+    for name in os.listdir(CACHE_DIR):
+        if not name.startswith("scholar_") or not name.endswith(".json"):
+            continue
+        p = _listdir_cache_json_path(name)
+        if p is None:
+            continue
+        data = _read_cache_json_object(p)
+        if data is None:
+            continue
+        doi = _normalized_doi_from_cache_data(data)
+        if not data.get("found") or not doi or data.get("warning"):
+            continue
+        # A file with a legacy name counts only until the DOI has one under the current name
+        fetched_dt = scholar_fetched_at(doi) or _fetched_at(data, p)
+        if fetched_dt is None:
+            continue
+        if _now_for_comparison(fetched_dt).timestamp() - fetched_dt.timestamp() >= seconds:
+            dois.add(doi)
     return dois
+
+
+def scholar_fetched_at(doi: str) -> datetime | None:
+    """When the Scholar entry for ``doi`` was last written, or None if there is none."""
+    p = _doi_metrics_cache_file(doi, "scholar")
+    if p is None or not p.is_file():
+        return None
+    return _fetched_at(_read_cache_json_object(p) or {}, p)
+
+
+def _fetched_at(data: dict, path: Path) -> datetime | None:
+    """When a cache file was written: its fetched_at field if present, else its mtime."""
+    fetched = _parse_cache_datetime(data.get("fetched_at"))
+    if fetched is not None:
+        return fetched
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return None
 
 
 def _write_cache(
@@ -359,9 +374,9 @@ def _write_cache(
     *,
     cache_seconds: int | None = None,
     previous_cached: dict | None = None,
-) -> None:
+) -> str:
     """
-    Write cache entry. value should include last_fetched_result.
+    Write cache entry and return its fetched_at. value should include last_fetched_result.
     When last_fetched_result != success, last_successful_fetch is preserved from previous_cached.
     """
     doi_key = normalize_doi(doi)
@@ -385,70 +400,122 @@ def _write_cache(
         logger.warning(
             "Refusing to write DOI metrics cache (invalid doi/prefix): %s %s", doi_key, prefix
         )
-        return
+        return data["fetched_at"]
     try:
         write_json_atomic(p, data)
     except OSError as e:
         logger.warning("Failed to write DOI metrics cache: %s", e)
+    return data["fetched_at"]
 
 
-def _parse_scholar_citations(soup: BeautifulSoup) -> tuple[int | None, bool]:
+# Shortest title, in letters and digits, that may match on only part of another
+_MIN_PARTIAL_TITLE = 20
+_MARKUP_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+# Scholar's labels before a title, such as [PDF][PDF] or [CITATION][C]
+_TITLE_LABELS_RE = re.compile(r"^(?:\s*\[[^\]]{1,12}\])+")
+_SUBTITLE_RE = re.compile(r":|\s[-–—]\s|—")
+
+
+def _plain_title(title: str) -> str:
+    """Title without markup or entities; Crossref titles can contain both."""
+    return " ".join(_MARKUP_RE.sub("", html.unescape(title)).split())
+
+
+def _title_key(title: str) -> str:
+    """Letters and digits only, so case, punctuation, spacing and accents do not matter."""
+    decomposed = unicodedata.normalize("NFKD", title).casefold()
+    return "".join(c for c in decomposed if c.isalnum())
+
+
+def _titles_partially_match(expected: str, found: str) -> bool:
+    """True if ``found`` is ``expected`` cut short by Scholar, or one of them lacks a subtitle."""
+    truncated = found.endswith(("…", "..."))
+    expected_key, found_key = _title_key(expected), _title_key(found)
+    if truncated:
+        return len(found_key) >= _MIN_PARTIAL_TITLE and expected_key.startswith(found_key)
+    for short, full in ((expected, found), (found, expected)):
+        head = _title_key(_SUBTITLE_RE.split(full, maxsplit=1)[0])
+        if len(head) >= _MIN_PARTIAL_TITLE and head == _title_key(short):
+            return True
+    return False
+
+
+def _cited_by_count(result: Tag) -> int:
+    """Count from one result's "Cited by" link; a result without one has no citations yet."""
+    for a in result.find_all("a", href=True):
+        m = re.match(r"Cited by (\d+)", a.get_text(strip=True))
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _parse_scholar_citations(
+    soup: BeautifulSoup, title: str | None = None
+) -> tuple[int | None, bool] | None:
     """
-    Extract citation count from a Scholar results page.
-    Returns (citations, no_results): no_results is True when the page says
-    "did not match any articles".
+    Extract the citation count of the article called ``title`` from a Scholar results page.
+    Returns (citations, False) for a matching result, (None, True) when the article is not
+    on a genuine results or "did not match any articles" page, and None for any other page.
+    Without a title, only a sole result is trusted.
     """
-    citations: int | None = None
-    for a in soup.find_all("a", href=True):
-        text = a.get_text(strip=True)
-        if text.startswith("Cited by"):
-            m = re.search(r"Cited by (\d+)", text)
-            if m:
-                try:
-                    citations = int(m.group(1))
-                    break
-                except ValueError:
-                    pass
+    results: list[tuple[str, Tag]] = []
+    for heading in soup.select(".gs_r h3, .gs_ri h3"):
+        found = _TITLE_LABELS_RE.sub("", " ".join(heading.get_text().split())).strip()
+        if not found.startswith("User profiles for"):
+            results.append((found, heading.find_parent(class_=["gs_ri", "gs_r"])))
 
-    no_results = "did not match any articles" in soup.get_text()
-    # Result found but no "Cited by" link (e.g. new article) => treat as 0
-    if citations is None and not no_results:
-        citations = 0
-    return citations, no_results
+    if not results:
+        return (None, True) if "did not match any articles" in soup.get_text() else None
+
+    if not title:
+        return (_cited_by_count(results[0][1]), False) if len(results) == 1 else (None, True)
+
+    expected = _TITLE_LABELS_RE.sub("", _plain_title(title)).strip()
+    expected_key = _title_key(expected)
+    match = next((r for t, r in results if _title_key(t) == expected_key), None) or next(
+        (r for t, r in results if _titles_partially_match(expected, t)), None
+    )
+    return (None, True) if match is None else (_cited_by_count(match), False)
 
 
 def _scholar_search(
-    query: str, headers: dict, proxies: dict | None
+    query: str, headers: dict, proxies: dict | None, title: str | None = None
 ) -> tuple[int | None, bool] | None:
     """
     Run one Google Scholar search and parse the result.
-    Returns (citations, no_results) on success, or None if the request failed or was blocked.
+    Returns (citations, no_match) on success, or None if the request failed, was blocked
+    or returned a page that is not a search result.
     """
     url = f"{GOOGLE_SCHOLAR_BASE}?hl=en&as_sdt=0%2C5&q={quote(query)}&btnG="
-    try:
-        resp = _scholar_session.get(url, headers=headers, timeout=30, proxies=proxies)
-    except requests.RequestException:
-        raise
+    resp = _scholar_session.get(url, headers=headers, timeout=30, proxies=proxies)
     if not resp.ok:
         logger.warning(
             "Google Scholar search failed (%s) for query: %.60s", resp.status_code, query
         )
         return None
-    if _is_blocked_response(resp.text, resp.url or url):
+    final_url = resp.url or url
+    # A recognised page is a result even if its scripts mention captcha
+    if _is_scholar_url(final_url):
+        result = _parse_scholar_citations(BeautifulSoup(resp.text, "html.parser"), title)
+        if result is not None:
+            return result
+    if _is_blocked_response(resp.text, final_url):
         logger.warning("Google Scholar appears to be blocking requests (CAPTCHA/IP block)")
-        logger.debug(
-            "Blocked response: url=%s status=%s body_snippet=%.500s",
-            resp.url,
-            resp.status_code,
-            (resp.text or "").strip()[:500],
-        )
-        _invalidate_scholar_url_from_http_cache(resp.url or url)
-        return None
-    soup = BeautifulSoup(resp.text, "html.parser")
-    return _parse_scholar_citations(soup)
+    else:
+        logger.warning("Google Scholar returned an unrecognised page (e.g. consent wall)")
+    logger.debug(
+        "Unusable response: url=%s status=%s body_snippet=%.500s",
+        resp.url,
+        resp.status_code,
+        (resp.text or "").strip()[:500],
+    )
+    _invalidate_scholar_url_from_http_cache(resp.url or url)
+    return None
 
 
-def _scholar_search_with_proxy_retries(query: str, headers: dict) -> tuple[int | None, bool] | None:
+def _scholar_search_with_proxy_retries(
+    query: str, headers: dict, title: str | None = None
+) -> tuple[int | None, bool] | None:
     """
     Try Google Scholar search: Tor proxy first (up to 3 attempts, same proxy),
     then each SOCKS5 proxy in turn. Returns first successful result or None.
@@ -464,7 +531,7 @@ def _scholar_search_with_proxy_retries(query: str, headers: dict) -> tuple[int |
     got_http_response = False  # True if any attempt got HTTP (even blocked/non-200)
     for proxies in proxies_list:
         try:
-            result = _scholar_search(query, headers, proxies)
+            result = _scholar_search(query, headers, proxies, title)
             got_http_response = True
             if result is not None:
                 return result
@@ -481,16 +548,25 @@ def _scholar_search_with_proxy_retries(query: str, headers: dict) -> tuple[int |
         )
     elif got_http_response:
         logger.warning(
-            "Scholar returned blocked/CAPTCHA or non-200 for all %d proxies for query %.60s",
+            "Scholar returned blocked/unrecognised pages or non-200 for all %d proxies for query %.60s",
             len(proxies_list),
             query,
         )
     return None
 
 
+# .com, .com.au, .co.uk, .de and so on: Scholar can redirect to a country domain
+_SCHOLAR_HOST_RE = re.compile(r"scholar\.google\.(com(\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2})")
+
+
+def _is_scholar_url(url: str) -> bool:
+    """True if the URL's host is Google Scholar; its query string is not evidence."""
+    return _SCHOLAR_HOST_RE.fullmatch(urlparse(url).hostname or "") is not None
+
+
 def _is_blocked_response(html: str, url: str) -> bool:
     """Detect if Google Scholar has blocked the request (CAPTCHA / rate limit page)."""
-    if "scholar.google.com" not in url:
+    if not _is_scholar_url(url):
         return True
     lower = html.lower()
     # Normal Scholar result pages (or consent/cookie wall) contain one of these; if present, not a block page
@@ -639,7 +715,7 @@ def _keep_previous_altmetric(
             if details.get(field) is None:
                 details[field] = old.get(field)
         score = details["score"]
-    _write_cache(
+    fetched_at = _write_cache(
         doi,
         "altmetric",
         {
@@ -659,7 +735,7 @@ def _keep_previous_altmetric(
         score=score,
         found=True,
         details=details,
-        last_fetch=datetime.now().isoformat(),
+        last_fetch=fetched_at,
         last_successful_fetch=previous.get("last_successful_fetch") if previous else None,
         last_fetched_result=FETCH_RESULT_ERROR,
     )
@@ -739,9 +815,8 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
                 reason,
                 (crossref.authors or [])[:10],
             )
-        now_iso = datetime.now().isoformat()
         result_code = FETCH_RESULT_AUTHOR_NOT_ALLOWED if crossref else FETCH_RESULT_NOT_FOUND
-        _write_cache(
+        fetched_at = _write_cache(
             doi,
             "altmetric",
             {
@@ -758,7 +833,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
             score=None,
             found=False,
             details=None,
-            last_fetch=now_iso,
+            last_fetch=fetched_at,
             last_fetched_result=result_code,
             error_reason=reason,
         )
@@ -781,8 +856,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
     else:
         details_dict = {"doi": doi, "score": None}
         score = None
-    now_iso = datetime.now().isoformat()
-    _write_cache(
+    fetched_at = _write_cache(
         doi,
         "altmetric",
         {
@@ -797,8 +871,8 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
         score=score,
         found=True,
         details=details_dict,
-        last_fetch=now_iso,
-        last_successful_fetch=now_iso,
+        last_fetch=fetched_at,
+        last_successful_fetch=fetched_at,
         last_fetched_result=FETCH_RESULT_SUCCESS,
     )
 
@@ -817,45 +891,60 @@ class ScholarCitationsResult:
     warning: str | None = None  # When found=True but citations=None: e.g. Scholar blocked
 
 
+def _keep_previous_scholar(
+    doi: str,
+    cached: dict | None,
+    result_code: str,
+    warning: str | None = None,
+) -> ScholarCitationsResult:
+    """
+    Cache and return the previous citation count after a lookup that found no new one.
+    A warning makes the entry expire within a day and be retried by the next daily run.
+    """
+    previous = cached if cached and cached.get("found", True) else {}
+    value = {
+        "found": True,
+        "citations": previous.get("citations"),
+        "last_fetched_result": result_code,
+    }
+    if warning:
+        value["warning"] = warning
+    fetched_at = _write_cache(
+        doi,
+        "scholar",
+        value,
+        cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING if warning else None,
+        previous_cached=cached,
+    )
+    return ScholarCitationsResult(
+        doi=doi,
+        citations=value["citations"],
+        found=True,
+        last_fetch=fetched_at,
+        last_successful_fetch=cached.get("last_successful_fetch") if cached else None,
+        last_fetched_result=result_code,
+        warning=warning,
+    )
+
+
 def _scholar_without_crossref(doi: str, cached: dict | None) -> ScholarCitationsResult:
     """Keep the previous citation count when authors cannot be checked; never cache a rejection."""
-    now_iso = datetime.now().isoformat()
     if not cached or not cached.get("found"):
         return ScholarCitationsResult(
             doi=doi,
             citations=None,
             found=False,
-            last_fetch=now_iso,
+            last_fetch=datetime.now().isoformat(),
             last_fetched_result=FETCH_RESULT_ERROR,
             error_reason=_NO_CROSSREF_METADATA,
         )
-    _write_cache(
-        doi,
-        "scholar",
-        {
-            "found": True,
-            "citations": cached.get("citations"),
-            "warning": _CROSSREF_UNAVAILABLE_WARNING,
-            "last_fetched_result": FETCH_RESULT_ERROR,
-        },
-        cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
-        previous_cached=cached,
-    )
-    return ScholarCitationsResult(
-        doi=doi,
-        citations=cached.get("citations"),
-        found=True,
-        last_fetch=now_iso,
-        last_successful_fetch=cached.get("last_successful_fetch"),
-        last_fetched_result=FETCH_RESULT_ERROR,
-        warning=_CROSSREF_UNAVAILABLE_WARNING,
-    )
+    return _keep_previous_scholar(doi, cached, FETCH_RESULT_ERROR, _CROSSREF_UNAVAILABLE_WARNING)
 
 
 def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> ScholarCitationsResult:
     """
     Fetch Google Scholar citation count for a DOI. Cached for 2 weeks.
-    Searches by DOI first; if that returns no results, searches by publication title.
+    Searches by DOI first; if the article is not among the results, searches by title.
     Returns found=False (401) if Crossref does not list Rummer, Bergseth, or Wu.
     force_refresh is for dev only (e.g. ?refresh=1); production/cron should not use it.
     """
@@ -913,9 +1002,8 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
                 reason,
                 (crossref.authors or [])[:10],
             )
-        now_iso = datetime.now().isoformat()
         result_code = FETCH_RESULT_AUTHOR_NOT_ALLOWED if crossref else FETCH_RESULT_NOT_FOUND
-        _write_cache(
+        fetched_at = _write_cache(
             doi,
             "scholar",
             {
@@ -930,7 +1018,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
             doi=doi,
             citations=None,
             found=False,
-            last_fetch=now_iso,
+            last_fetch=fetched_at,
             last_fetched_result=result_code,
             error_reason=reason,
         )
@@ -942,121 +1030,44 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
         "Referer": "https://scholar.google.com/",
     }
 
+    title = _plain_title(crossref.title or "") or None
+    blocked = "Google Scholar blocked requests on all proxies (CAPTCHA/IP block)"
     try:
         # 1. Search by DOI (try each proxy in turn if one is offline or blocked)
-        result = _scholar_search_with_proxy_retries(doi, headers)
-        if result is None:
-            # Scholar blocked on all proxies; Crossref already passed so found=True
-            warning = "Google Scholar blocked requests on all proxies (CAPTCHA/IP block)"
-            now_iso = datetime.now().isoformat()
-            if cached is not None and cached.get("found", True):
-                # Keep existing data but update fetched_at so last_fetch reflects this run
-                _write_cache(
-                    doi,
-                    "scholar",
-                    {
-                        "found": True,
-                        "citations": cached.get("citations"),
-                        "warning": warning,
-                        "last_fetched_result": FETCH_RESULT_BLOCKED,
-                    },
-                    cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
-                    previous_cached=cached,
-                )
-                return ScholarCitationsResult(
-                    doi=doi,
-                    citations=cached.get("citations"),
-                    found=True,
-                    last_fetch=now_iso,
-                    last_successful_fetch=cached.get("last_successful_fetch"),
-                    last_fetched_result=FETCH_RESULT_BLOCKED,
-                    warning=warning,
-                )
-            _write_cache(
-                doi,
-                "scholar",
-                {
-                    "found": True,
-                    "citations": None,
-                    "warning": warning,
-                    "last_fetched_result": FETCH_RESULT_BLOCKED,
-                },
-                cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
-                previous_cached=cached if cached is not None else None,
-            )
-            return ScholarCitationsResult(
-                doi=doi,
-                citations=None,
-                found=True,
-                last_fetch=now_iso,
-                last_successful_fetch=cached.get("last_successful_fetch") if cached else None,
-                last_fetched_result=FETCH_RESULT_BLOCKED,
-                warning=warning,
-            )
-
-        citations, no_results = result
-
-        # 2. If DOI search had no results, search by publication title
-        if citations is None and no_results and crossref.title:
-            title_query = crossref.title.strip()
-            if title_query:
-                title_result = _scholar_search_with_proxy_retries(title_query, headers)
-                if title_result is not None and title_result[0] is not None:
-                    citations = title_result[0]
-                    logger.info(
-                        "Scholar DOI search had no results; got citations via title: %.60s",
-                        title_query,
-                    )
-
-        now_iso = datetime.now().isoformat()
-        _write_cache(
-            doi,
-            "scholar",
-            {"found": True, "citations": citations, "last_fetched_result": FETCH_RESULT_SUCCESS},
-        )
-        return ScholarCitationsResult(
-            doi=doi,
-            citations=citations,
-            found=True,
-            last_fetch=now_iso,
-            last_successful_fetch=now_iso,
-            last_fetched_result=FETCH_RESULT_SUCCESS,
-        )
-
+        result = _scholar_search_with_proxy_retries(doi, headers, title)
+        # 2. If the article was not among the DOI results, search by publication title
+        if result is not None and result[0] is None and title:
+            result = _scholar_search_with_proxy_retries(title, headers, title)
     except requests.RequestException as e:
         logger.warning("Failed to scrape Google Scholar citations for DOI %s: %s", doi, e)
-        now_iso = datetime.now().isoformat()
-        warning = "Google Scholar request failed (network or proxy error)"
-        prev_cached, _ = _read_cache(doi, "scholar")
-        previous_citations = (
-            prev_cached.get("citations")
-            if prev_cached is not None and prev_cached.get("found", True)
-            else None
-        )
-        previous_successful_fetch = (
-            prev_cached.get("last_successful_fetch") if prev_cached is not None else None
-        )
-        _write_cache(
+        return _keep_previous_scholar(
             doi,
-            "scholar",
-            {
-                "found": True,
-                "citations": previous_citations,
-                "warning": warning,
-                "last_fetched_result": FETCH_RESULT_ERROR,
-            },
-            cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
-            previous_cached=prev_cached,
+            cached,
+            FETCH_RESULT_ERROR,
+            "Google Scholar request failed (network or proxy error)",
         )
-        return ScholarCitationsResult(
-            doi=doi,
-            citations=previous_citations,
-            found=True,
-            last_fetch=now_iso,
-            last_successful_fetch=previous_successful_fetch,
-            last_fetched_result=FETCH_RESULT_ERROR,
-            warning=warning,
-        )
+
+    if result is None:
+        # Scholar blocked on all proxies; Crossref already passed so found=True
+        return _keep_previous_scholar(doi, cached, FETCH_RESULT_BLOCKED, blocked)
+    citations = result[0]
+    if citations is None:
+        # Scholar does not list it: keep any earlier count, with no warning to retry daily
+        logger.info("Google Scholar has no matching result for DOI %s", doi)
+        return _keep_previous_scholar(doi, cached, FETCH_RESULT_NOT_FOUND)
+    fetched_at = _write_cache(
+        doi,
+        "scholar",
+        {"found": True, "citations": citations, "last_fetched_result": FETCH_RESULT_SUCCESS},
+    )
+    return ScholarCitationsResult(
+        doi=doi,
+        citations=citations,
+        found=True,
+        last_fetch=fetched_at,
+        last_successful_fetch=fetched_at,
+        last_fetched_result=FETCH_RESULT_SUCCESS,
+    )
 
 
 @dataclass
@@ -1089,8 +1100,6 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
             last_fetched_result=cached.get("last_fetched_result"),
             error_reason=cached.get("error_reason"),
         )
-
-    now_iso = datetime.now().isoformat()
     try:
         raw = _request_crossref(doi, force_refresh)
         result_code = FETCH_RESULT_NOT_FOUND
@@ -1100,7 +1109,7 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
         result_code = FETCH_RESULT_ERROR
         cache_seconds = CACHE_SECONDS_BLOCKED_OR_WARNING
         if _has_crossref_data(cached):
-            _write_cache(
+            fetched_at = _write_cache(
                 doi,
                 "crossref",
                 {"found": True, "data": cached["data"], "last_fetched_result": result_code},
@@ -1111,14 +1120,14 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
                 doi=doi,
                 found=True,
                 data=cached["data"],
-                last_fetch=now_iso,
+                last_fetch=fetched_at,
                 last_successful_fetch=cached.get("last_successful_fetch"),
                 last_fetched_result=result_code,
             )
 
     if raw is None:
         reason = "Crossref API error or DOI not found"
-        _write_cache(
+        fetched_at = _write_cache(
             doi,
             "crossref",
             {
@@ -1134,12 +1143,12 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
             doi=doi,
             found=False,
             data=None,
-            last_fetch=now_iso,
+            last_fetch=fetched_at,
             last_fetched_result=result_code,
             error_reason=reason,
         )
 
-    _write_cache(
+    fetched_at = _write_cache(
         doi,
         "crossref",
         {"found": True, "data": raw, "last_fetched_result": FETCH_RESULT_SUCCESS},
@@ -1149,7 +1158,7 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
         doi=doi,
         found=True,
         data=raw,
-        last_fetch=now_iso,
-        last_successful_fetch=now_iso,
+        last_fetch=fetched_at,
+        last_successful_fetch=fetched_at,
         last_fetched_result=FETCH_RESULT_SUCCESS,
     )

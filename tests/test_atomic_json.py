@@ -80,7 +80,6 @@ def test_doi_cache_writers_keep_old_entry_on_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "replace", _fail)
 
     scholar_citations._write_cache("10.1234/x", "scholar", {"found": True, "citations": 4})
-    assert scholar_citations.touch_scholar_cache("10.1234/x") is False
 
     assert path.read_text() == before
     assert os.listdir(tmp_path) == [path.name]

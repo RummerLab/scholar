@@ -8,6 +8,7 @@ from email.utils import formatdate
 from pathlib import Path
 
 from flask import Flask, jsonify, make_response, request, send_from_directory
+from werkzeug.http import parse_etags
 
 import src.cache_config  # noqa: F401 - configure HTTP cache before requests
 
@@ -253,13 +254,8 @@ def _doi_cache_headers(
 
 
 def _etag_matches_request(etag: str, request_etag: str | None) -> bool:
-    """True if request's If-None-Match matches our ETag (allows 304)."""
-    if not request_etag:
-        return False
-    # If-None-Match can be "etag1", "etag1", "etag2" or *
-    if request_etag.strip() == "*":
-        return True
-    return etag.strip() in [e.strip().strip('"') for e in request_etag.split(",")]
+    """True if request's If-None-Match matches our ETag, weak or strong (allows 304)."""
+    return parse_etags(request_etag).contains_weak(etag)
 
 
 def _validate_doi_for_api(doi: str) -> tuple[str | None, str | None]:
