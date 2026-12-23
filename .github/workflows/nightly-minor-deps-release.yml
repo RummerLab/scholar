@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install pinned resolver
-        run: python -m pip install uv==0.13.7
+        run: python -m pip install uv==0.14.0
 
       - name: Refresh aged in-major dependencies
         id: changes
