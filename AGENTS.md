@@ -32,6 +32,10 @@ Or: `python -m ruff check . --fix && python -m ruff format .`
 - `ruff format .` — format
 - Fix any remaining Ruff issues before finishing
 
+## Scheduled jobs
+
+`scripts/scholar.cron` (schedule) and `scripts/cron_job.py` (jobs, scholar IDs) are copied root-owned outside `/app` by `cron/Dockerfile`, because cron runs them as root; jobs drop to `app_user`, take their environment from PID 1 and log to `docker logs`. Never write that environment to disk or logs.
+
 ## Testing
 
 ```bash
@@ -41,6 +45,8 @@ pytest tests/ -v
 python -m pytest tests/ -m "not integration and not credentials"
 # Production image + Gunicorn smoke check (requires Docker):
 python -m tests.smoke_web
+# Cron daemon runs the scheduled jobs in a built cron image:
+python -m tests.smoke_cron --image scholar-cron:smoke
 ```
 
 Add or update tests for code you change. Fix failures before finishing.
@@ -91,4 +97,4 @@ Before merging any pull request:
 
 ## Dependency release policy
 
-Images and CI install hash-pinned `requirements*.lock`; direct constraints remain in `requirements*.txt`. Regenerate with `python scripts/dependency_release.py update` using pinned uv. Preserve the three-day release age, bounded upgrades, production-graph release decision, and exact-commit validation in the nightly workflows. Developer-only updates must not publish a release. Container checks use native ARM64 and AMD64 runners with no credentials or external-service access.
+Images and CI install hash-pinned `requirements*.lock`; direct constraints remain in `requirements*.txt`. Regenerate with `python scripts/dependency_release.py update` using pinned uv, and commit the locks with any `requirements*.txt` change: CI runs `dependency_release.py check`, which fails when they disagree (including Dependabot PRs that raise a floor above the locked version). Preserve the three-day release age, bounded upgrades, production-graph release decision, and exact-commit validation in the nightly workflows. Developer-only updates must not publish a release. Container checks use native ARM64 and AMD64 runners with no credentials or external-service access.

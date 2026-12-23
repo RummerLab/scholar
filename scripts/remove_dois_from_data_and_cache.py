@@ -16,6 +16,7 @@ from common import PROJECT_ROOT, setup_script  # noqa: E402
 
 setup_script()
 
+from src.atomic_json import write_json_atomic  # noqa: E402
 from src.doi_utils import normalize_doi  # noqa: E402
 from src.path_safety import safe_path_under  # noqa: E402
 from src.scholar_citations import (  # noqa: E402
@@ -67,8 +68,7 @@ def main() -> int:
             if dropped:
                 data["publications"] = new_pubs
                 try:
-                    with path.open("w", encoding="utf-8") as f:
-                        json.dump(data, f, indent=2)
+                    write_json_atomic(path, data, indent=2)
                     removed_from_data += dropped
                     print(f"  {name}: removed {dropped} publication(s)")
                 except OSError as e:

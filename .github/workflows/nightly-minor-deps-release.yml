@@ -48,6 +48,7 @@ jobs:
       - name: Validate changed dependencies
         if: steps.changes.outputs.changed == 'true'
         run: |
+          .venv/bin/python scripts/dependency_release.py check
           .venv/bin/ruff check .
           .venv/bin/ruff format --check .
           CACHE_DIR="$RUNNER_TEMP/test-cache" .venv/bin/python -m pytest tests/ -m "not integration and not credentials" \

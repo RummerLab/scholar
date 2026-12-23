@@ -86,9 +86,9 @@ jobs:
           cd /app
           python -c "import main, src.scholar_fetcher"
           python -c "import runpy, sys; sys.path.insert(0, \"scripts\"); runpy.run_path(\"scripts/revalidate_doi_metrics.py\")"
-          crontab -u app_user -l | grep "main.py ynWS968AAAAJ"
-          crontab -u app_user -l | grep "scripts/revalidate_doi_metrics.py"
           '
+      - name: Verify scheduled jobs run under cron
+        run: python -m tests.smoke_cron --image "$IMAGE-cron:$TAG"
       - name: Log in to GHCR
         if: inputs.publish
         uses: docker/login-action@v4

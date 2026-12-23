@@ -58,28 +58,43 @@ def _get_worksheet() -> Optional[Worksheet]:
     return _worksheet
 
 
+def _mark_unavailable(error: Exception) -> None:
+    """Stop using the sheet for the rest of this process after an API failure."""
+    global _worksheet
+    logger.warning("Journal impact factor sheet unavailable: %s", error)
+    _worksheet = _UNAVAILABLE_WORKSHEET
+
+
 def load_impact_factor() -> dict[str, str]:
     """
     Load the impact factor data from the Google Sheet and return it as a dictionary with lowercase keys.
+    Returns ``{}`` if the sheet cannot be read.
     """
     sheet = _get_worksheet()
     if sheet is None:
         return {}
 
-    journal_names = sheet.col_values(1)[1:]  # Column A (Journal names), excluding the header
-    impact_factors = sheet.col_values(2)[1:]  # Column B (Impact factors), excluding the header
+    try:
+        journal_names = sheet.col_values(1)[1:]  # Column A (Journal names), excluding the header
+        impact_factors = sheet.col_values(2)[1:]  # Column B (Impact factors), excluding the header
+    except Exception as e:
+        _mark_unavailable(e)
+        return {}
 
     # Extend lists to match length
     max_length = max(len(journal_names), len(impact_factors))
     journal_names.extend([None] * (max_length - len(journal_names)))
     impact_factors.extend([None] * (max_length - len(impact_factors)))
 
-    # Create a dictionary with lowercase journal names as keys
-    impact_factor_data = {
-        str(journal_name).strip().lower(): "" if impact_factor is None else str(impact_factor)
-        for journal_name, impact_factor in zip(journal_names, impact_factors)
-        if journal_name and str(journal_name).strip()
-    }
+    # Lowercase journal names as keys; a filled row wins over a blank duplicate.
+    impact_factor_data: dict[str, str] = {}
+    for journal_name, impact_factor in zip(journal_names, impact_factors):
+        key = str(journal_name or "").strip().lower()
+        if not key:
+            continue
+        value = "" if impact_factor is None else str(impact_factor)
+        if value.strip() or key not in impact_factor_data:
+            impact_factor_data[key] = value
 
     return impact_factor_data
 
@@ -91,4 +106,7 @@ def add_impact_factor(journal_name: str, impact_factor: str) -> None:
     sheet = _get_worksheet()
     if sheet is None:
         return
-    sheet.append_row([journal_name, impact_factor])
+    try:
+        sheet.append_row([journal_name, impact_factor])
+    except Exception as e:
+        _mark_unavailable(e)

@@ -21,6 +21,7 @@ import requests.adapters
 from bs4 import BeautifulSoup, Tag
 
 from .altmetric import AltmetricUnavailableError, fetch_altmetric_details
+from .atomic_json import write_json_atomic
 from .crossref import (
     CrossrefResponse,
     CrossrefUnavailableError,
@@ -382,8 +383,7 @@ def _write_cache(
         )
         return data["fetched_at"]
     try:
-        with p.open("w", encoding="utf-8") as f:
-            json.dump(data, f)
+        write_json_atomic(p, data)
     except OSError as e:
         logger.warning("Failed to write DOI metrics cache: %s", e)
     return data["fetched_at"]

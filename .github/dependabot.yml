@@ -10,7 +10,7 @@ updates:
     ignore:
       # scholarly imports modules that bibtexparser 2 removed.
       - dependency-name: 'bibtexparser'
-        update-types: ['version-update:semver-major']
+        versions: ['>=2']
     groups:
       minor-and-patch:
         update-types: ['minor', 'patch']

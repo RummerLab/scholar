@@ -20,6 +20,7 @@ from urllib.parse import quote
 import requests
 import requests_cache
 
+from .atomic_json import write_json_atomic
 from .doi_utils import normalize_doi, title_key, titles_match
 from .logger import print_warn
 from .path_safety import safe_path_under
@@ -122,8 +123,7 @@ def _save_title_cache() -> None:
         return
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        with cache_file.open("w", encoding="utf-8") as f:
-            json.dump(_crossref_title_cache, f, indent=2)
+        write_json_atomic(cache_file, _crossref_title_cache, indent=2)
     except OSError:
         pass
 

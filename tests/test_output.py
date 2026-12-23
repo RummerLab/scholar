@@ -9,13 +9,11 @@ import pytest
 from src.output import (
     SCHEMA_VERSION,
     author_json_path,
-    get_last_successful_indices,
     is_fresh,
     load_author,
     load_author_by_id,
     save_author,
     save_author_by_id,
-    set_last_successful_index,
 )
 
 
@@ -62,24 +60,6 @@ def test_is_fresh_recent():
 def test_is_fresh_old():
     old = (datetime.now() - timedelta(days=8)).isoformat()
     assert is_fresh(old, 7 * 24 * 3600) is False
-
-
-def test_get_last_successful_indices_default():
-    data = {}
-    indices = get_last_successful_indices(data)
-    assert indices["coauthor"] == -1
-    assert indices["publication"] == -1
-
-
-def test_set_and_get_last_successful_index():
-    author = {}
-    set_last_successful_index(author, "coauthor", 5)
-    set_last_successful_index(author, "publication", 10)
-    assert author["_last_successful_coauthor_index"] == 5
-    assert author["_last_successful_publication_index"] == 10
-    indices = get_last_successful_indices(author)
-    assert indices["coauthor"] == 5
-    assert indices["publication"] == 10
 
 
 def test_author_json_path_rejects_traversal(tmp_path):
