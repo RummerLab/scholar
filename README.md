@@ -8,13 +8,13 @@ News and media coverage for the lab site lives in [rummerlab-website `data/media
 
 See also [Zotero](https://www.zotero.org/), an [open source citation manager](https://github.com/zotero/zotero).
 
-`python -m venv scholar && source scholar/bin/activate`
+`python3.15 -m venv scholar && source scholar/bin/activate`
 
 ## Installation
 
 ### Prerequisites
 
-- Python 3.10+ (required by Scrapling)
+- Python 3.15 (the only supported version)
 - Flask
 - scholarly
 - Wikipedia
@@ -28,7 +28,7 @@ See also [Zotero](https://www.zotero.org/), an [open source citation manager](ht
     ```bash
     git clone https://github.com/RummerLab/scholar.git
     cd scholar
-    python -m venv scholar
+    python3.15 -m venv scholar  # Windows: py -3.15 -m venv scholar
     source scholar/bin/activate
     pip install -r requirements.txt
     # Optional: lint + test tools
@@ -100,6 +100,10 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 The override disables Watchtower updates for the locally built containers. For CI-style builds sharing the base automatically, use `docker buildx bake -f docker-bake.hcl --load` (requires Buildx); this produces `scholar:smoke` and `scholar-cron:smoke` for the host architecture.
 
 For local (non-Docker) browser-based DOI fetching on sites that block plain HTTP, install [Scrapling](https://github.com/D4Vinci/Scrapling) browser deps with `scrapling install` after `pip install -r requirements.txt`.
+
+### DOI lookup
+
+A DOI is read from the publication's URL or page, with publisher additions such as `/full`, `.full.pdf`, bioRxiv versions and OUP article numbers removed. A trailing number that could be part of the DOI is kept only if doi.org has that longer DOI registered. If the URL gives nothing, the title is searched on Crossref, then on Google (first 5 results). A title-based match must have the same title, allowing for case, punctuation, markup, truncation with an ellipsis and a missing subtitle. For a Google result, the title is checked against Crossref's record, or against the page if Crossref does not have the DOI.
 
 ### Caching
 
@@ -277,7 +281,7 @@ python -m tests.smoke_web
 
 This builds the actual base and web Dockerfiles, starts the web image with its production Gunicorn command and non-root user, waits for its Docker health check, and verifies profile, publication, and metric responses over HTTP for all three scholars. It mounts synthetic profiles and fresh DOI caches from a temporary directory and disables external networking. The container is removed after the check, including on failures, and its logs are printed. To check an image already built, use `python -m tests.smoke_web --no-build --image scholar-web:smoke`.
 
-GitHub Actions runs Ruff, the offline suite on Python **3.10** (the oldest supported version), **3.12** and **3.15** (the Docker runtime), and production image checks on native **AMD64 and ARM64** runners. Both architectures build the actual web and cron images through `docker-bake.hcl`, verify the web HTTP contracts, launch Chromium without network access, and check the installed scraper schedule. These checks run on pull requests, pushes to `main`/`master`, and `v*` tags. The single **Release checks** status fails if any required job fails, is cancelled, or is skipped. Test result XML is uploaded as workflow artifacts. Configure **Release checks** as a required status in the repository's branch protection/ruleset.
+GitHub Actions runs Ruff, the offline suite on Python **3.15** (the Docker runtime and only supported version), and production image checks on native **AMD64 and ARM64** runners. Both architectures build the actual web and cron images through `docker-bake.hcl`, verify the web HTTP contracts, launch Chromium without network access, and check the installed scraper schedule. These checks run on pull requests, pushes to `main`/`master`, and `v*` tags. The single **Release checks** status fails if any required job fails, is cancelled, or is skipped. Test result XML is uploaded as workflow artifacts. Configure **Release checks** as a required status in the repository's branch protection/ruleset.
 
 To publish, create and push a new stable `vMAJOR.MINOR.PATCH` tag containing these workflows, then run **Release** against it. For example, choose an unused version and run:
 

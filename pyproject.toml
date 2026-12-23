@@ -3,7 +3,7 @@ name = "scholar"
 version = "1.2.31"
 description = "Google Scholar scraper and API"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.15"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

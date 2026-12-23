@@ -14,7 +14,7 @@ DOI = "10.1000/title"
 
 
 def _work(family: str = AUTHOR, doi: str = DOI) -> dict:
-    return {"DOI": doi, "author": [{"family": family}]}
+    return {"DOI": doi, "title": [TITLE], "author": [{"family": family}]}
 
 
 def _body(*items: dict) -> str:
@@ -93,22 +93,21 @@ def test_search_without_a_match_is_cached(monkeypatch, items, author):
     assert len(calls) == 1
 
 
-def test_legacy_miss_is_searched_again_and_legacy_doi_is_kept(monkeypatch):
+def test_unversioned_cache_entries_are_searched_again(monkeypatch):
     cache_file = cr._title_cache_file()
     cache_file.parent.mkdir(parents=True)
     legacy = {cr._cache_key(TITLE, AUTHOR): None, cr._cache_key("Found", AUTHOR): "10.1000/old"}
     cache_file.write_text(json.dumps(legacy), encoding="utf-8")
-    calls = _crossref(monkeypatch, (200, _body()))
+    calls = _crossref(monkeypatch, (200, _body()), (200, _body()))
 
-    assert cr.search_doi_by_title("Found", AUTHOR) == "10.1000/old"
-    assert not calls
+    assert cr.search_doi_by_title("Found", AUTHOR) is None
     assert cr.search_doi_by_title(TITLE, AUTHOR) is None
-    assert len(calls) == 1
+    assert len(calls) == 2
 
     # The re-checked miss is now trusted
     _restart(monkeypatch)
     assert cr.search_doi_by_title(TITLE, AUTHOR) is None
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("contents", ["not json", "[]"])
