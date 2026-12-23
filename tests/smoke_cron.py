@@ -60,7 +60,8 @@ def check_scheduled_jobs(container: str) -> None:
             scholar_id,
         )
     # Root-owned leftovers, as from a manual `docker exec`, must not block a job.
-    docker("exec", container, "touch", "scholar_data/smoke.txt", "cache/smoke.txt")
+    leftovers = "scholar_data/smoke.txt cache/smoke.txt src/logs/app.log"
+    docker("exec", container, "sh", "-ec", f"mkdir -p src/logs; touch {leftovers}")
     docker("exec", container, "sed", "-i", r"s/^0 [0-9]* /* * /", "/etc/cron.d/scholar_cron")
 
     logs = wait_for_logs(

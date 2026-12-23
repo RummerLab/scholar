@@ -20,8 +20,9 @@ from pathlib import Path
 APP_DIR = "/app"
 APP_USER = "app_user"
 SCHOLAR_IDS = ("ynWS968AAAAJ", "g9B1IoQAAAAJ", "cXDRggIAAAAJ")
-# Volumes the jobs write; a manual `docker exec` as root can leave files there.
-WRITABLE_DIRS = ("/app/scholar_data", "/app/cache")
+# Where the jobs write (two volumes and the log of src/logger.py); a manual
+# `docker exec` as root can leave files there.
+WRITABLE_DIRS = ("/app/scholar_data", "/app/cache", "/app/src/logs")
 CONTAINER_ENVIRON = Path("/proc/1/environ")
 LOCK_FILE = Path("/run/scholar_cron.lock")
 LOCK_WAIT_SECONDS = 12 * 60 * 60
@@ -48,9 +49,12 @@ def give_to_user(directory: str, uid: int, gid: int) -> None:
     """Hand ``directory`` and its contents to ``uid`` without following symlinks."""
     for _, dirs, files, dir_fd in os.fwalk(directory):
         for name in [".", *dirs, *files]:
-            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            if (info.st_uid, info.st_gid) != (uid, gid):
-                os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
+            try:
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if (info.st_uid, info.st_gid) != (uid, gid):
+                    os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # e.g. a SQLite journal that the web container just removed
 
 
 def acquire_lock(lock_file, wait_seconds: float, poll_seconds: float = 30) -> bool:
@@ -105,6 +109,8 @@ def main(argv: list[str]) -> int:
             log(f"FAILED {argv[0]}: the previous job is still running")
             return 1
         for directory in WRITABLE_DIRS:
+            if not os.path.isdir(directory):
+                continue  # the job creates it, as app_user
             try:
                 give_to_user(directory, user.pw_uid, user.pw_gid)
             except OSError as error:
