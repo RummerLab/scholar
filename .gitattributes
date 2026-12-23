@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# cron ignores or mangles CRLF crontabs, even in images built on Windows
+*.cron text eol=lf

@@ -48,7 +48,13 @@ Images are based on the official Python slim image for Debian 13 (trixie); [`bas
 - **web** – Gunicorn + Flask API serving scholar data
 - **cron** – Runs the main scraper and DOI metrics revalidation on a schedule
 
-**Cron schedule** (in `cron/Dockerfile`): full scholar pipeline (`python -u main.py <id>`) at **00:00 daily**; DOI metrics revalidation at **02:00 daily** — each for the three scholar IDs in that file.
+**Cron schedule** ([`scripts/scholar.cron`](scripts/scholar.cron), UTC): full scholar pipeline (`python -u main.py <id>`) at **00:00 daily** for each scholar ID in [`scripts/cron_job.py`](scripts/cron_job.py); DOI metrics revalidation at **02:00 daily**. Jobs run as `app_user` with the container's environment, so `.env` changes apply once the container is recreated. A failed scholar does not stop the others, and a job waits for the previous one to finish. Output and failures (`FAILED ...`) appear in the container logs:
+
+```bash
+docker compose logs cron
+```
+
+To run a whole job now: `docker compose exec cron python /usr/local/lib/scholar/cron_job.py scrape` (or `revalidate`).
 
 ### Odroid / GHCR deployment
 
@@ -125,7 +131,7 @@ Wait for containers to be ready (check status with `docker compose ps`). Then to
 docker compose ps
 
 # If containers are running, execute the script
-docker compose exec cron python main.py ynWS968AAAAJ
+docker compose exec --user app_user cron python main.py ynWS968AAAAJ
 
 # If you get a "container is restarting" error, check logs
 docker compose logs web
@@ -285,7 +291,7 @@ python -m tests.smoke_web
 
 This builds the actual base and web Dockerfiles, starts the web image with its production Gunicorn command and non-root user, waits for its Docker health check, and verifies profile, publication, and metric responses over HTTP for all three scholars. It mounts synthetic profiles and fresh DOI caches from a temporary directory and disables external networking. The container is removed after the check, including on failures, and its logs are printed. To check an image already built, use `python -m tests.smoke_web --no-build --image scholar-web:smoke`.
 
-GitHub Actions runs Ruff, the offline suite on Python **3.15** (the Docker runtime and only supported version), and production image checks on native **AMD64 and ARM64** runners. Both architectures build the actual web and cron images through `docker-bake.hcl`, verify the web HTTP contracts, launch Chromium without network access, and check the installed scraper schedule. These checks run on pull requests, pushes to `main`/`master`, and `v*` tags. The single **Release checks** status fails if any required job fails, is cancelled, or is skipped. Test result XML is uploaded as workflow artifacts. Configure **Release checks** as a required status in the repository's branch protection/ruleset.
+GitHub Actions runs Ruff, the offline suite on Python **3.15** (the Docker runtime and only supported version), and production image checks on native **AMD64 and ARM64** runners. Both architectures build the actual web and cron images through `docker-bake.hcl`, verify the web HTTP contracts, launch Chromium without network access, and have the cron daemon run both scheduled jobs (`tests/smoke_cron.py`). These checks run on pull requests, pushes to `main`/`master`, and `v*` tags. The single **Release checks** status fails if any required job fails, is cancelled, or is skipped. Test result XML is uploaded as workflow artifacts. Configure **Release checks** as a required status in the repository's branch protection/ruleset.
 
 To publish, create and push a new stable `vMAJOR.MINOR.PATCH` tag containing these workflows, then run **Release** against it. For example, choose an unused version and run:
 
@@ -371,7 +377,7 @@ The three DOI endpoints ignore `?refresh=1` and serve from cache as usual, unles
 - **Progress** is saved to `scholar_data/<id>.checkpoint`, which the API never lists or serves. A run that is killed or times out leaves the served file as it was, and the next run continues from the checkpoint (records over 7 days old are fetched again). Delete the file to start over.
 - **Matching:** the current Scholar listing decides which publications exist and their order. Stored DOIs are matched on `author_pub_id` and reused without requests; blank links are looked up again, and a stored DOI with a publisher addition is corrected. Publications with no DOI are searched for again on each completed run.
 - **Failures:** a publication or coauthor that cannot be fetched keeps its stored record and is tried again on the next run. If more than half of either fail, the run exits non-zero, `last_fetched` is not advanced and the checkpoint is kept; a first-ever run then publishes nothing.
-- **Shorter lists:** an empty publication list, or one at least 20% (and 3 entries) shorter than the stored one, is treated as a bad response: the run exits non-zero and changes nothing. If the removals are real, run once with `ALLOW_PUBLICATION_SHRINK=1`, for example `docker compose exec -e ALLOW_PUBLICATION_SHRINK=1 cron python main.py <id>`. A truncated coauthor list keeps the stored one.
+- **Shorter lists:** an empty publication list, or one at least 20% (and 3 entries) shorter than the stored one, is treated as a bad response: the run exits non-zero and changes nothing. If the removals are real, run once with `ALLOW_PUBLICATION_SHRINK=1`, for example `docker compose exec --user app_user -e ALLOW_PUBLICATION_SHRINK=1 cron python main.py <id>`. A truncated coauthor list keeps the stored one.
 - **Time limit:** Scholar blocks can make `scholarly` retry forever, so each scholar is limited to `SCRAPE_TIMEOUT_SECONDS` (Unix only). As an estimate, 250 publications and 100 coauthors take one to two hours at the default delays, most on a first run with many DOI lookups.
 - **Impact factors:** if the Google Sheet cannot be read, stored values are kept.
 
