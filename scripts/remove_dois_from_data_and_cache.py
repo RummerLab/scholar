@@ -2,6 +2,9 @@
 """
 Remove DOIs from scholar_data (publication entries) and from the DOI metrics cache.
 
+The DOIs and the removed publications' IDs are added to scholar_data/excluded_dois.txt, so
+that later scrapes and revalidation runs leave them out. Delete their lines to undo.
+
 Usage:
   python scripts/remove_dois_from_data_and_cache.py 10.1093/conphys/coab030 10.14288/1.0071389
 
@@ -12,12 +15,13 @@ import json
 import os
 import sys
 
-from common import PROJECT_ROOT, setup_script  # noqa: E402
+from common import scholar_data_dir, setup_script  # noqa: E402
 
 setup_script()
 
 from src.atomic_json import write_json_atomic  # noqa: E402
 from src.doi_utils import normalize_doi  # noqa: E402
+from src.excluded_dois import add_exclusions, drop_excluded  # noqa: E402
 from src.path_safety import safe_path_under  # noqa: E402
 from src.scholar_citations import (  # noqa: E402
     CACHE_DIR,
@@ -41,13 +45,9 @@ def main() -> int:
         print("No DOIs to remove.", file=sys.stderr)
         return 1
 
-    # Scholar data directory
-    data_dir = os.environ.get("SCHOLAR_DATA_DIR", "scholar_data")
-    if not os.path.isabs(data_dir):
-        data_dir = os.path.join(PROJECT_ROOT, data_dir)
-    data_dir = os.path.abspath(data_dir)
-
-    removed_from_data = 0
+    data_dir = scholar_data_dir()
+    changed = []  # (path, data, publications to keep)
+    excluded = set(to_remove)
     if os.path.isdir(data_dir):
         for name in os.listdir(data_dir):
             if not name.endswith(".json"):
@@ -61,20 +61,28 @@ def main() -> int:
             except (json.JSONDecodeError, OSError):
                 continue
             pubs = data.get("publications") or []
-            new_pubs = [
-                p for p in pubs if normalize_doi((p.get("doi") or "").strip()) not in to_remove
-            ]
-            dropped = len(pubs) - len(new_pubs)
-            if dropped:
-                data["publications"] = new_pubs
-                try:
-                    write_json_atomic(path, data, indent=2)
-                    removed_from_data += dropped
-                    print(f"  {name}: removed {dropped} publication(s)")
-                except OSError as e:
-                    print(f"  {name}: failed to write: {e}", file=sys.stderr)
+            kept = drop_excluded(pubs, to_remove)
+            if len(kept) < len(pubs):
+                changed.append((path, data, kept))
+                excluded.update(
+                    p["author_pub_id"] for p in pubs if p not in kept and p.get("author_pub_id")
+                )
     else:
         print(f"Scholar data dir not found: {data_dir}", file=sys.stderr)
+
+    # Saved first: an interrupted run must not leave a removal that the next scrape undoes.
+    add_exclusions(data_dir, excluded)
+
+    removed_from_data = 0
+    for path, data, kept in changed:
+        dropped = len(data["publications"]) - len(kept)
+        data["publications"] = kept
+        try:
+            write_json_atomic(path, data, indent=2)
+            removed_from_data += dropped
+            print(f"  {path.name}: removed {dropped} publication(s)")
+        except OSError as e:
+            print(f"  {path.name}: failed to write: {e}", file=sys.stderr)
 
     # DOI metrics cache (scholar_*.json, altmetric_*.json, crossref_*.json)
     removed_from_cache = 0

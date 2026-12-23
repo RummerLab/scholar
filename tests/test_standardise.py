@@ -1,6 +1,8 @@
 """Unit tests for standardise module."""
 
-from src.standardise import initialize, levenshtein, standardise_authors
+import pytest
+
+from src.standardise import initialize, standardise_authors
 
 
 def test_initialize_empty():
@@ -12,32 +14,40 @@ def test_initialize_single_name():
     assert initialize("Smith") == "Smith, "
 
 
-def test_initialize_two_names():
-    assert initialize("John Smith") == "Smith, J."
-
-
-def test_initialize_three_names():
-    assert initialize("John Paul Smith") == "Smith, J. P."
-
-
-def test_standardise_authors_empty():
-    assert standardise_authors(None) == ""
-
-
-def test_standardise_authors_single():
-    assert standardise_authors("John Smith") == "Smith, J."
-
-
-def test_standardise_authors_multiple():
-    result = standardise_authors("John Smith and Jane Doe")
-    assert "Smith, J." in result
-    assert "Doe, J." in result
-    assert ", " in result
-
-
-def test_levenshtein_identical():
-    assert levenshtein("test", "test") == 0
-
-
-def test_levenshtein_one_edit():
-    assert levenshtein("test", "tost") == 1
+@pytest.mark.parametrize(
+    ("authors", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("John Smith", "Smith, J."),
+        ("John Paul Smith", "Smith, J. P."),
+        ("John Smith and Jane Doe", "Smith, J., Doe, J."),
+        ("Jane McCormick", "McCormick, J."),
+        ("Ann MacDonald", "MacDonald, A."),
+        ("Jan de Boer", "de Boer, J."),
+        ("J van der Meer", "van der Meer, J."),
+        ("Anna Van der Meer", "Van der Meer, A."),
+        ("de Boer", "de Boer"),
+        ("Van Morrison", "Morrison, V."),
+        ("Sean O'Brien", "O'Brien, S."),
+        ("Anne Smith-Jones", "Smith-Jones, A."),
+        ("Josée Nuñez-García", "Nuñez-García, J."),
+        ("Élise Côté", "Côté, É."),
+        ("Wang Wang", "Wang, W."),
+        ("Y Wang and Y Wang", "Wang, Y., Wang, Y."),
+        ("J J Smith", "Smith, J. J."),
+        ("JL Rummer", "Rummer, J. L."),
+        ("J.L. Rummer", "Rummer, J. L."),
+        ("Jodie L. Rummer", "Rummer, J. L."),
+        ("J-P Gattuso", "Gattuso, J. P."),
+        ("Jean-Pierre Gattuso", "Gattuso, J."),
+        ("JODIE RUMMER", "Rummer, J."),
+        ("jodie rummer", "Rummer, J."),
+        ("Wei LI", "Li, W."),
+        ("Anh LE", "Le, A."),
+        ("Jane Doe and ...", "Doe, J., ..."),
+        ("Madonna and Jane Doe", "Madonna, Doe, J."),
+    ],
+)
+def test_standardise_authors(authors, expected):
+    assert standardise_authors(authors) == expected

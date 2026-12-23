@@ -33,6 +33,13 @@ def test_config_loads_from_env(monkeypatch, tmp_path):
     assert Path(config.output_path) == tmp_path / "test123.json"
 
 
+def test_retired_env_settings_are_ignored(monkeypatch):
+    """An existing .env may still set them, with any value."""
+    for name in ("MAX_RETRIES", "RETRY_BASE_DELAY"):
+        monkeypatch.setenv(name, "not a number")
+    assert Config(scholar_id="test123")
+
+
 def test_retry_decorator_retries_on_exception():
     """Retry decorator retries and eventually raises."""
     attempts = []

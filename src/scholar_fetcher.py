@@ -37,11 +37,16 @@ def fetch_profile(scholar_id: str) -> dict[str, Any]:
     return author
 
 
+# The sites read only a coauthor's name, affiliation and ID. These sections all come from the
+# one profile page; "publications" and "coauthors" would add many requests per coauthor.
+_COAUTHOR_SECTIONS = ("basics", "indices", "counts", "public_access")
+
+
 # scholarly.fill mutates its argument, even when it then fails, so each attempt gets a copy.
 @with_retry(max_retries=3, base_delay=5.0)
 def fill_coauthor(coauthor: dict[str, Any]) -> dict[str, Any]:
     """Return a filled copy of a single coauthor."""
-    return scholarly.fill(copy.deepcopy(coauthor))
+    return scholarly.fill(copy.deepcopy(coauthor), sections=list(_COAUTHOR_SECTIONS))
 
 
 @with_retry(max_retries=3, base_delay=5.0)
