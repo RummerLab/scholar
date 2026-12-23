@@ -49,19 +49,19 @@ def _enrich_publication(pub: dict, author_name: str, previous_pub: dict | None) 
         return pub
 
     prev = previous_pub or {}
-    if prev.get("doi") or prev.get("doi_link"):
-        # Resolved before: never look it up again.
-        doi_res = {key: prev.get(key) or pub.get(key, "") for key in _DOI_FIELDS}
-    else:
-        try:
-            doi_res = resolve_doi_for_publication(
-                pub.get("pub_url", ""),
-                bib.get("title", ""),
-                author_name.split()[-1] if author_name else "",
-            )
-        except Exception as e:
-            log.warning("DOI resolution failed for %s: %s", bib.get("title"), e)
-            doi_res = {}
+    stored = {key: prev.get(key) or "" for key in _DOI_FIELDS}
+    try:
+        # The resolver reuses good stored values without requests, retries blank
+        # ones and corrects a stored DOI that doi.org does not know.
+        doi_res = resolve_doi_for_publication(
+            pub.get("pub_url", ""),
+            bib.get("title", ""),
+            author_name.split()[-1] if author_name else "",
+            **{f"previous_{key}": value or None for key, value in stored.items()},
+        )
+    except Exception as e:
+        log.warning("DOI resolution failed for %s: %s", bib.get("title"), e)
+        doi_res = stored
 
     pub.update({key: doi_res.get(key) or "" for key in _DOI_FIELDS})
     bib["authors_standardised"] = standardise_authors(bib.get("author", ""))

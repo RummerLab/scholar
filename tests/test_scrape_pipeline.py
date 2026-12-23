@@ -8,11 +8,14 @@ import time
 from datetime import datetime, timedelta
 
 import pytest
+import requests
 from scholarly import _navigator as scholarly_navigator
 
 import main
-from src import journal_impact_factor, scholar_fetcher
+from src import doi as doi_module
+from src import doi_resolver, journal_impact_factor, scholar_fetcher
 from src.config import Config
+from src.doi_resolver import resolve_doi_for_publication
 
 SCHOLAR_ID = "ynWS968AAAAJ"
 
@@ -101,7 +104,9 @@ def pipeline(tmp_path, monkeypatch):
     fake = FakeScholarly()
     p = Pipeline(tmp_path, fake)
 
-    def resolve(pub_url, *args, **kwargs):
+    def resolve(pub_url, title, author, **previous):
+        if previous.get("previous_doi"):
+            return {key.removeprefix("previous_"): value for key, value in previous.items()}
         key = pub_url.rsplit("/", 1)[1]
         p.doi_lookups.append(key)
         return {"doi": f"10.1234/{key}", "doi_link": f"https://doi.org/10.1234/{key}"}
@@ -491,3 +496,123 @@ def test_first_run_creates_the_data_directory(pipeline, tmp_path):
     data_dir = tmp_path / "not" / "there"
     assert pipeline.run(scholar_data_dir=str(data_dir)) == 0
     assert os.listdir(data_dir) == [pipeline.path.name]
+
+
+class FakeDoiOrg:
+    """The real resolver, with every network call replaced and counted."""
+
+    def __init__(self, monkeypatch):
+        self.requests = []
+        self.searches = []
+        self.unregistered = set()
+        monkeypatch.setattr(main, "resolve_doi_for_publication", resolve_doi_for_publication)
+        monkeypatch.setattr(doi_module, "_fetch_json", self.fetch_json)
+        monkeypatch.setattr(doi_resolver, "_get_doi_impl", lambda url, author: None)
+        monkeypatch.setattr(doi_resolver, "_get_doi_from_title_impl", self.search)
+
+    def fetch_json(self, url):
+        self.requests.append(url)
+        if url.startswith("https://shortdoi.org/"):
+            return {"ShortDOI": "10/short"}
+        doi = url.removeprefix("https://doi.org/api/handles/")
+        if doi in self.unregistered:
+            response = requests.Response()
+            response.status_code = 404
+            raise requests.HTTPError(response=response)
+        return {"values": [{"type": "URL", "data": {"value": f"https://example.test/{doi}"}}]}
+
+    def search(self, title, author):
+        self.searches.append(title)
+
+
+def stored_record(key, doi, **fields):
+    return {
+        "author_pub_id": key,
+        "bib": {"title": f"Paper {key}", "journal": "Journal J"},
+        "num_citations": 0,
+        "doi": doi,
+        "doi_link": f"https://doi.org/{doi}",
+        "doi_short": f"10/{key.lower()}",
+        "doi_short_link": f"https://doi.org/10/{key.lower()}",
+        "doi_resolved_link": f"https://publisher.test/{key}",
+    } | fields
+
+
+def doi_fields(record):
+    return {key: record[key] for key in main._DOI_FIELDS}
+
+
+def test_complete_stored_data_needs_no_doi_requests(pipeline, monkeypatch):
+    doi_org = FakeDoiOrg(monkeypatch)
+    stored = [stored_record(f"P{i}", f"10.1234/paper.{i}") for i in range(200)]
+    pipeline.write({"publications": stored})
+    pipeline.fake.listing = [(f"P{i}", i) for i in reversed(range(200))]
+
+    assert pipeline.run() == 0
+
+    assert doi_org.requests == [] and doi_org.searches == []
+    published = pipeline.pubs()
+    assert all(doi_fields(published[p["author_pub_id"]]) == doi_fields(p) for p in stored)
+
+
+def test_stored_doi_with_publisher_addition_is_corrected(pipeline, monkeypatch):
+    doi_org = FakeDoiOrg(monkeypatch)
+    doi_org.unregistered = {"10.1234/a/full"}
+    pipeline.write({"publications": [stored_record("A", "10.1234/a/full")]})
+    pipeline.fake.listing = [("A", 1)]
+
+    assert pipeline.run() == 0
+
+    record = pipeline.pubs()["A"]
+    assert record["doi"] == "10.1234/a"
+    assert record["doi_link"] == "https://doi.org/10.1234/a"
+    assert record["doi_resolved_link"] == "https://example.test/10.1234/a"
+
+
+def test_blank_resolved_link_is_looked_up_again(pipeline, monkeypatch):
+    FakeDoiOrg(monkeypatch)
+    pipeline.write({"publications": [stored_record("A", "10.1234/a", doi_resolved_link="")]})
+    pipeline.fake.listing = [("A", 1)]
+
+    assert pipeline.run() == 0
+
+    record = pipeline.pubs()["A"]
+    assert record["doi_resolved_link"] == "https://example.test/10.1234/a"
+    assert record["doi_short"] == "10/a"
+
+
+def test_resolver_error_keeps_the_stored_doi(pipeline, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("resolver broke")
+
+    stored = stored_record("A", "10.1234/a", doi_resolved_link="")
+    pipeline.write({"publications": [stored]})
+    pipeline.fake.listing = [("A", 1)]
+    monkeypatch.setattr(main, "resolve_doi_for_publication", broken)
+
+    assert pipeline.run() == 0
+    assert doi_fields(pipeline.pubs()["A"]) == doi_fields(stored)
+
+
+@pytest.mark.parametrize("interruption", ["killed", "largely failed"])
+def test_finished_publications_without_a_doi_are_not_searched_again(
+    pipeline, monkeypatch, interruption
+):
+    doi_org = FakeDoiOrg(monkeypatch)
+
+    def interrupt(key):
+        if interruption == "killed" and key == "B":
+            raise Kill
+
+    pipeline.fake.on_fill = interrupt
+    if interruption == "killed":
+        with pytest.raises(Kill):
+            pipeline.run()
+    else:
+        pipeline.fake.fail = {"B", "C"}
+        assert pipeline.run() == 1
+    pipeline.fake.on_fill = lambda key: None
+    pipeline.fake.fail = set()
+
+    assert pipeline.run() == 0
+    assert doi_org.searches == ["Paper A", "Paper B", "Paper C"]
