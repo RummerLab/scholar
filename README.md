@@ -63,7 +63,7 @@ The default `docker-compose.yml` pulls release images from GitHub Container Regi
 - `ghcr.io/rummerlab/scholar:latest` — web API
 - `ghcr.io/rummerlab/scholar-cron:latest` — scheduled scraper
 
-Both images support **linux/arm64** (including the Odroid-M2 with a 64-bit Ubuntu OS) and **linux/amd64**. Docker selects the correct architecture automatically. Playwright Chromium requires a 64-bit OS; 32-bit ARM is not supported. Images become available after the first successful **Release** workflow containing these changes.
+Both images support **linux/arm64** (including the Odroid-M2 with a 64-bit Ubuntu OS) and **linux/amd64**. Docker selects the correct architecture automatically. Playwright Chromium requires a 64-bit OS; 32-bit ARM is not supported. Images become available after the first successful release containing these changes.
 
 For an existing installation in `~/scholar`, after the changes are merged and the first release images have been published:
 
@@ -79,6 +79,13 @@ curl --fail http://localhost:8000/health
 Keep your existing `.env` and `google-credentials.json`. The Compose project name, container names, port **8000**, and named volumes are unchanged, so running these commands from the same directory preserves existing scholar data and caches. If you previously used `-p` or `COMPOSE_PROJECT_NAME`, keep that same project name. Do not remove the volumes. `--remove-orphans` removes the obsolete, exited base service. For a new installation, copy `.env.template` to `.env` and supply your Google credentials before starting.
 
 If either image returns an authentication error, the package owner must make **both** packages public under the RummerLab organization’s Packages → package → Package settings → Change visibility. GHCR packages are initially private even for public repositories ([GitHub documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)). Alternatively, use `docker login ghcr.io` with a classic GitHub token with `read:packages`; private pulls by Watchtower also require its registry authentication configuration ([Watchtower documentation](https://containrrr.dev/watchtower/private-registries/)). No registry token belongs in the repository or image.
+
+### Upgrading from v1.2.31
+
+- In the existing `.env`, set `FRESH_DATA_SECONDS=43200`. The old value, `82800`, can skip a daily scrape. Then run `git pull --ff-only` and `docker compose up -d --no-build`; Watchtower does not apply `.env` or Compose changes.
+- `?refresh=1` on the DOI endpoints is ignored unless `ALLOW_REFRESH=1`. `MAX_RETRIES` and `RETRY_BASE_DELAY` are no longer read.
+- The DOI endpoints answer `503` when an upstream outage leaves nothing to serve, instead of `401` or `404`. Co-author entries no longer include their publication lists once refetched.
+- The `downloaded_files` volume is no longer used. Running without Docker needs Python 3.15.
 
 ### Automatic updates with your existing Watchtower
 
@@ -313,17 +320,18 @@ This builds the actual base and web Dockerfiles, starts the web image with its p
 
 GitHub Actions runs Ruff, the offline suite on Python **3.15** (the Docker runtime and only supported version), and production image checks on native **AMD64 and ARM64** runners. Both architectures build the actual web and cron images through `docker-bake.hcl`, verify the web HTTP contracts, launch Chromium without network access, and have the cron daemon run both scheduled jobs (`tests/smoke_cron.py`). These checks run on pull requests, pushes to `main`/`master`, and `v*` tags. The single **Release checks** status fails if any required job fails, is cancelled, or is skipped. Test result XML is uploaded as workflow artifacts. Configure **Release checks** as a required status in the repository's branch protection/ruleset.
 
-To publish, create and push a new stable `vMAJOR.MINOR.PATCH` tag containing these workflows, then run **Release** against it. For example, choose an unused version and run:
+To publish, first set the new `version` in `pyproject.toml` through a pull request and merge it. Then push the matching stable tag, choosing an unused version:
 
 ```bash
 git switch main
 git pull --ff-only
 git tag v1.2.3
 git push origin v1.2.3
-gh workflow run release.yml --ref v1.2.3
 ```
 
-The workflow rejects branches and prerelease tags, reruns CI, then builds and tests both architectures before pushing architecture-specific GHCR tags. Only after both succeed does it assemble the versioned multi-platform images, create the GitHub release, and advance the `latest` tags for Watchtower. Version tags include the `v` (for example, `ghcr.io/rummerlab/scholar:v1.2.3`). Publication uses the workflow's `GITHUB_TOKEN` with `packages:write`, with no extra registry secret. The two image tags update sequentially; rerun a failed Release workflow to complete a partial publication. Rerunning an older version deliberately moves `latest` back to that version.
+Pushing the tag starts the **Docker release** workflow; do not start a release workflow as well, or the version is published twice. Watch it with `gh run list --workflow docker-release.yml`.
+
+The workflow rejects branches, prerelease tags and tags that differ from the version in `pyproject.toml`, reruns CI, then builds and tests both architectures before pushing architecture-specific GHCR tags. Only after both succeed does it assemble the versioned multi-platform images, create the GitHub release, and advance the `latest` tags for Watchtower. Version tags include the `v` (for example, `ghcr.io/rummerlab/scholar:v1.2.3`). Publication uses the workflow's `GITHUB_TOKEN` with `packages:write`, with no extra registry secret. The two image tags update sequentially; rerun a failed release run (`gh run rerun <run-id> --failed`) to complete a partial publication. Rerunning an older version deliberately moves `latest` back to that version.
 
 Use this workflow for releases; direct publication through the GitHub UI bypasses the checks and image publication. The workflow does not SSH to the Odroid: Watchtower handles container updates once the deployment uses GHCR images. No test suite guarantees upstream services or live websites remain available; these checks protect the repository's API contracts and production images.
 
@@ -420,7 +428,7 @@ Keep the same Compose project name and existing volumes/bind mounts. Keep your `
 
 Use the Compose tag variable `SCHOLAR_IMAGE_TAG` to pin both services to a published `vMAJOR.MINOR.PATCH` tag for rollback. Local builds use `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build` (Scholar must first build its base service with the same two files).
 
-`docker-release.yml` publishes stable `v*` tag pushes, manual runs with an existing version tag, and calls from the nightly updater. It checks the exact release commit, validates both native architectures without secrets or upstream services, publishes the GitHub release, then updates the multi-platform `latest` tags. To publish manually, push an unused stable version tag on `main`, or rerun the Docker release workflow with that existing tag. The normal `GITHUB_TOKEN` needs contents/packages write permission; no PAT is required. Tag publication created by `GITHUB_TOKEN` does not trigger other workflows, so nightly calls the reusable release workflow explicitly.
+`docker-release.yml` publishes stable `v*` tag pushes, manual runs with an existing version tag, and calls from the nightly updater. It checks the exact release commit, validates both native architectures without secrets or upstream services, publishes the GitHub release, then updates the multi-platform `latest` tags. To publish manually, push an unused stable version tag on `main` that matches the version in `pyproject.toml`; see [Production smoke test and releases](#production-smoke-test-and-releases). The normal `GITHUB_TOKEN` needs contents/packages write permission; no PAT is required. Tag publication created by `GITHUB_TOKEN` does not trigger other workflows, so nightly calls the reusable release workflow explicitly.
 
 Nightly updates run at 00:27 Australia/Brisbane. Python direct constraints live in `requirements.txt` and `requirements-dev.txt`; their generated `requirements.lock` and `requirements-dev.lock` pin the full graph with hashes. uv excludes versions uploaded in the last **three days** and keeps upgrades within each locked package's major (within its minor for 0.x), without downgrading. The age gate reduces exposure to newly compromised releases; it does not guarantee package safety.
 

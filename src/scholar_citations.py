@@ -254,6 +254,26 @@ def _authors_contain_allowed(
     return any(map(_has_allowed_surname, [*(author_families or []), *(authors or [])]))
 
 
+def _may_record_an_outage(data: dict, prefix: str) -> bool:
+    """
+    True for a "nothing found" entry that may only mean Crossref was unreachable.
+    v1.2.31 kept a failed ``/crossref`` request as an error for 30 days, and an outage on
+    the other routes as a ``not_found`` rejection, without ``crossref_checked``, for 14.
+    """
+    if data.get("found") is not False:
+        return False
+    result = data.get("last_fetched_result")
+    if prefix != "crossref":
+        return result == FETCH_RESULT_NOT_FOUND and not data.get("crossref_checked")
+    if result != FETCH_RESULT_ERROR:
+        return False
+    fetched = _parse_cache_datetime(data.get("fetched_at"))
+    if fetched is None:
+        return True
+    age = _now_for_comparison(fetched).timestamp() - fetched.timestamp()
+    return age > CACHE_SECONDS_UNAVAILABLE
+
+
 def _read_cache(doi: str, prefix: str) -> tuple[dict | None, bool]:
     """Return (cached_value, is_expired). Cached value has 'value' and 'expires_at'."""
     p = _doi_metrics_cache_to_read(doi, prefix)
@@ -266,7 +286,7 @@ def _read_cache(doi: str, prefix: str) -> tuple[dict | None, bool]:
         exp_dt = _parse_cache_datetime(data.get("expires_at"))
         if exp_dt is None:
             return None, True
-        if _now_for_comparison(exp_dt) > exp_dt:
+        if _now_for_comparison(exp_dt) > exp_dt or _may_record_an_outage(data, prefix):
             return data, True
         return data, False
     except OSError, TypeError:
@@ -851,6 +871,7 @@ def fetch_altmetric_score(
                 "score": None,
                 "details": None,
                 "error_reason": reason,
+                "crossref_checked": True,
                 "last_fetched_result": result_code,
             },
             previous_cached=cached if cached is not None else None,
@@ -1039,6 +1060,7 @@ def fetch_google_scholar_citations(
                 "found": False,
                 "citations": None,
                 "error_reason": reason,
+                "crossref_checked": True,
                 "last_fetched_result": result_code,
             },
             previous_cached=cached if cached is not None else None,
