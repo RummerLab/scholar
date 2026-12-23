@@ -37,7 +37,7 @@ class FakeScholarly:
     def search_author_id(self, scholar_id):
         return {"scholar_id": scholar_id, "name": "Jodie L Rummer", "container_type": "Author"}
 
-    def fill(self, obj):
+    def fill(self, obj, sections=()):
         if obj.get("scholar_id") == SCHOLAR_ID:
             if "profile" in self.fail:
                 raise RuntimeError("blocked")
