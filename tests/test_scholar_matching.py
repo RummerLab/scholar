@@ -212,3 +212,25 @@ def test_only_pages_served_by_scholar_are_read(monkeypatch, url, citations):
     monkeypatch.setattr(sc._scholar_session, "get", lambda *_a, **_k: page)
 
     assert _fetch().citations == citations
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        # Two different papers extend the Crossref title, so neither is trusted
+        _result(f"{TITLE}: part one", 900) + _result(f"{TITLE}: part two", 901),
+        _result(f"{TITLE}? A reply", 900),
+    ],
+)
+def test_uncertain_partial_matches_are_not_read(monkeypatch, page):
+    _pages(monkeypatch, page, page)
+
+    assert _fetch().citations is None
+
+
+def test_ellipsis_in_the_crossref_title_is_not_a_cut(monkeypatch):
+    _crossref(monkeypatch, "Into the deep and far beyond the reef\u2026")
+    page = _result("Into the deep and far beyond the reef edge", 900)
+    _pages(monkeypatch, page, page)
+
+    assert _fetch().citations is None

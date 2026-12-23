@@ -6,6 +6,7 @@ import re
 from datetime import datetime
 from email.utils import formatdate
 from pathlib import Path
+from typing import Callable
 
 from flask import Flask, jsonify, make_response, request, send_from_directory
 from werkzeug.http import parse_etags
@@ -15,10 +16,13 @@ import src.cache_config  # noqa: F401 - configure HTTP cache before requests
 from .doi_utils import normalize_doi
 from .path_safety import safe_path_under
 from .scholar_citations import (
+    CACHE_SECONDS_UNAVAILABLE,
+    FETCH_RESULT_ERROR,
     fetch_altmetric_score,
     fetch_crossref_for_api,
     fetch_google_scholar_citations,
 )
+from .time_budget import TimeBudget
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +36,9 @@ SCHOLAR_DATA_DIR_ABS = os.path.abspath(SCHOLAR_DATA_DIR)
 DOI_CACHE_MAX_AGE = 86400  # 1 day
 # Failed or blocked lookups: absorbs bursts, but clients see a recovery within minutes
 DOI_FAILED_CACHE_MAX_AGE = 300
+# Seconds for all the upstream requests behind one DOI request. rummerlab-website gives up after
+# 20s, so previously cached data has to be on its way before then
+DOI_REQUEST_BUDGET_SECONDS = 17
 
 
 def _validated_scholar_id(scholar_id: str) -> str | None:
@@ -226,11 +233,6 @@ def get_scholar_publications(id):
 _DOI_PATTERN = re.compile(r"^10\.\d{4,9}/[-._;()/:a-zA-Z0-9]+$")
 
 
-def _normalize_doi_for_api(doi: str) -> str:
-    """Normalize DOI: unquote (handles single and multiple URL-encoding) and strip."""
-    return normalize_doi(doi)
-
-
 def _doi_cache_headers(
     last_fetch: str, doi: str, last_fetched_result: str | None
 ) -> dict[str, str]:
@@ -253,17 +255,12 @@ def _doi_cache_headers(
     }
 
 
-def _etag_matches_request(etag: str, request_etag: str | None) -> bool:
-    """True if request's If-None-Match matches our ETag, weak or strong (allows 304)."""
-    return parse_etags(request_etag).contains_weak(etag)
-
-
 def _validate_doi_for_api(doi: str) -> tuple[str | None, str | None]:
     """
     Normalize and validate DOI for API use.
     Returns (normalized_doi, None) if valid, or (None, error_message) if invalid.
     """
-    normalized = _normalize_doi_for_api(doi)
+    normalized = normalize_doi(doi)
     if not normalized:
         return None, "Invalid DOI: empty"
     if "/" not in normalized:
@@ -290,154 +287,129 @@ def robots_txt():
     return body, 200, {"Content-Type": "text/plain; charset=utf-8"}
 
 
-@app.route("/altmetric/<path:doi>", methods=["GET"])
-def get_altmetric(doi: str):
+def _fetch_history(result) -> dict:
+    """When the data was fetched and how the latest lookup went, as far as known."""
+    fields = ("last_fetch", "last_successful_fetch", "last_fetched_result")
+    return {name: value for name in fields if (value := getattr(result, name)) is not None}
+
+
+def _doi_response(
+    doi: str,
+    fetch: Callable,
+    payload: Callable[..., dict],
+    *,
+    failure_status: int,
+    failure_error: str,
+    log_failure: Callable[..., None],
+):
     """
-    Fetch Altmetric data for a DOI. Cached for 2 weeks.
-    Returns full Altmetric data (score, title, authors, counts, etc.).
-    Returns 401 if Crossref does not list Rummer, Bergseth, or Wu.
-    Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
+    Answer a DOI route: validate the DOI, look it up and apply the cache headers.
+    ``payload`` builds the route's own fields of a successful body. A lookup that found
+    nothing because of an outage answers 503 instead of ``failure_status``.
     """
     normalized_doi, err = _validate_doi_for_api(doi)
     if err:
         resp = jsonify({"error": err})
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
-    doi = normalized_doi
-    force_refresh = _force_refresh_requested()
-    result = fetch_altmetric_score(doi, force_refresh=force_refresh)
+    result = fetch(
+        normalized_doi,
+        force_refresh=_force_refresh_requested(),
+        budget=TimeBudget(DOI_REQUEST_BUDGET_SECONDS),
+    )
     if not result.found:
-        logger.warning(
-            "Altmetric API returning 401 for DOI %s (publication not found or author not in allowlist)",
-            doi,
-        )
-        body = {"error": "Publication not found or author not in allowlist"}
+        unavailable = result.last_fetched_result == FETCH_RESULT_ERROR
+        if unavailable:
+            logger.warning("Returning 503 for DOI %s: %s", result.doi, result.error_reason)
+        else:
+            log_failure(result)
+        body = {"error": _UNAVAILABLE_ERROR if unavailable else failure_error}
         if result.error_reason:
             body["reason"] = result.error_reason
-        if result.last_fetch is not None:
-            body["last_fetch"] = result.last_fetch
-        if result.last_successful_fetch is not None:
-            body["last_successful_fetch"] = result.last_successful_fetch
-        if result.last_fetched_result is not None:
-            body["last_fetched_result"] = result.last_fetched_result
-        resp = jsonify(body)
+        resp = jsonify({**body, **_fetch_history(result)})
         resp.headers["Cache-Control"] = "no-store"
-        return resp, 401
-    headers = _doi_cache_headers(result.last_fetch, result.doi, result.last_fetched_result)
-    etag = hashlib.sha256(f"{result.doi}:{result.last_fetch}".encode()).hexdigest()
-    if _etag_matches_request(etag, request.headers.get("If-None-Match")):
+        if unavailable:
+            resp.headers["Retry-After"] = str(CACHE_SECONDS_UNAVAILABLE)
+        return resp, 503 if unavailable else failure_status
+    headers = _doi_cache_headers(result.last_fetch or "", result.doi, result.last_fetched_result)
+    if parse_etags(request.headers.get("If-None-Match")).contains_weak(headers["ETag"].strip('"')):
         resp = make_response("", 304)
         resp.headers.update(headers)
         return resp
-    data = result.details if result.details else {"doi": result.doi, "score": result.score}
-    data = {**data, "last_fetch": result.last_fetch}
-    if result.last_successful_fetch is not None:
-        data["last_successful_fetch"] = result.last_successful_fetch
-    if result.last_fetched_result is not None:
-        data["last_fetched_result"] = result.last_fetched_result
+    # last_fetch is always present in a successful body, even when unknown
+    data = {**payload(result), "last_fetch": result.last_fetch, **_fetch_history(result)}
+    if warning := getattr(result, "warning", None):
+        data["warning"] = warning
     resp = jsonify(data)
     resp.headers.update(headers)
     return resp
+
+
+_NOT_ALLOWED_ERROR = "Publication not found or author not in allowlist"
+_UNAVAILABLE_ERROR = "Lookup temporarily unavailable; try again later"
+
+
+@app.route("/altmetric/<path:doi>", methods=["GET"])
+def get_altmetric(doi: str):
+    """
+    Fetch Altmetric data for a DOI. Cached for 2 weeks.
+    Returns full Altmetric data (score, title, authors, counts, etc.).
+    Returns 401 if Crossref does not list Rummer, Bergseth, or Wu, or 503 if Crossref
+    is unavailable and nothing is cached.
+    Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
+    """
+    return _doi_response(
+        doi,
+        fetch_altmetric_score,
+        lambda r: r.details or {"doi": r.doi, "score": r.score},
+        failure_status=401,
+        failure_error=_NOT_ALLOWED_ERROR,
+        log_failure=lambda r: logger.warning(
+            "Altmetric API returning 401 for DOI %s (publication not found or author not in allowlist)",
+            r.doi,
+        ),
+    )
 
 
 @app.route("/google-citations/<path:doi>", methods=["GET"])
 def get_google_citations(doi: str):
     """
     Fetch Google Scholar citation count for a DOI. Cached for 2 weeks.
-    Returns 401 if Crossref does not list Rummer, Bergseth, or Wu.
+    Returns 401 if Crossref does not list Rummer, Bergseth, or Wu, or 503 if Crossref
+    is unavailable and nothing is cached.
     Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
     """
-    normalized_doi, err = _validate_doi_for_api(doi)
-    if err:
-        resp = jsonify({"error": err})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 400
-    doi = normalized_doi
-    force_refresh = _force_refresh_requested()
-    result = fetch_google_scholar_citations(doi, force_refresh=force_refresh)
-    if not result.found:
-        logger.warning(
+    return _doi_response(
+        doi,
+        fetch_google_scholar_citations,
+        lambda r: {"doi": r.doi, "citations": r.citations},
+        failure_status=401,
+        failure_error=_NOT_ALLOWED_ERROR,
+        log_failure=lambda r: logger.warning(
             "Google citations API returning 401 for DOI %s (publication not found or author not in allowlist)",
-            doi,
-        )
-        body = {"error": "Publication not found or author not in allowlist"}
-        if result.error_reason:
-            body["reason"] = result.error_reason
-        if result.last_fetch is not None:
-            body["last_fetch"] = result.last_fetch
-        if result.last_successful_fetch is not None:
-            body["last_successful_fetch"] = result.last_successful_fetch
-        if result.last_fetched_result is not None:
-            body["last_fetched_result"] = result.last_fetched_result
-        resp = jsonify(body)
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 401
-    headers = _doi_cache_headers(result.last_fetch, result.doi, result.last_fetched_result)
-    etag = hashlib.sha256(f"{result.doi}:{result.last_fetch}".encode()).hexdigest()
-    if _etag_matches_request(etag, request.headers.get("If-None-Match")):
-        resp = make_response("", 304)
-        resp.headers.update(headers)
-        return resp
-    data = {
-        "doi": result.doi,
-        "citations": result.citations,
-        "last_fetch": result.last_fetch,
-    }
-    if result.last_successful_fetch is not None:
-        data["last_successful_fetch"] = result.last_successful_fetch
-    if result.last_fetched_result is not None:
-        data["last_fetched_result"] = result.last_fetched_result
-    if result.warning:
-        data["warning"] = result.warning
-    resp = jsonify(data)
-    resp.headers.update(headers)
-    return resp
+            r.doi,
+        ),
+    )
 
 
 @app.route("/crossref/<path:doi>", methods=["GET"])
 def get_crossref(doi: str):
     """
     Fetch Crossref works API data for a DOI. Cached for 1 month.
-    Returns the full Crossref API response (status, message-type, message).
+    Returns the full Crossref API response (status, message-type, message), 404 if
+    Crossref does not have the DOI, or 503 if it is unavailable and nothing is cached.
     Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
     """
-    normalized_doi, err = _validate_doi_for_api(doi)
-    if err:
-        resp = jsonify({"error": err})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 400
-    doi = normalized_doi
-    force_refresh = _force_refresh_requested()
-    result = fetch_crossref_for_api(doi, force_refresh=force_refresh)
-    if not result.found:
-        logger.warning("Crossref API returning 404 for DOI %s: %s", doi, result.error_reason)
-        body = {"error": "DOI not found or Crossref API error"}
-        if result.error_reason:
-            body["reason"] = result.error_reason
-        if result.last_fetch is not None:
-            body["last_fetch"] = result.last_fetch
-        if result.last_successful_fetch is not None:
-            body["last_successful_fetch"] = result.last_successful_fetch
-        if result.last_fetched_result is not None:
-            body["last_fetched_result"] = result.last_fetched_result
-        resp = jsonify(body)
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 404
-    headers = _doi_cache_headers(result.last_fetch or "", result.doi, result.last_fetched_result)
-    etag = hashlib.sha256(f"{result.doi}:{result.last_fetch}".encode()).hexdigest()
-    if _etag_matches_request(etag, request.headers.get("If-None-Match")):
-        resp = make_response("", 304)
-        resp.headers.update(headers)
-        return resp
-    data = dict(result.data) if result.data else {}
-    data["last_fetch"] = result.last_fetch
-    if result.last_successful_fetch is not None:
-        data["last_successful_fetch"] = result.last_successful_fetch
-    if result.last_fetched_result is not None:
-        data["last_fetched_result"] = result.last_fetched_result
-    resp = jsonify(data)
-    resp.headers.update(headers)
-    return resp
+    return _doi_response(
+        doi,
+        fetch_crossref_for_api,
+        lambda r: dict(r.data or {}),
+        failure_status=404,
+        failure_error="DOI not found or Crossref API error",
+        log_failure=lambda r: logger.warning(
+            "Crossref API returning 404 for DOI %s: %s", r.doi, r.error_reason
+        ),
+    )
 
 
 if __name__ == "__main__":

@@ -252,6 +252,7 @@ Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy 
 - `src/retry.py` – Retry decorator with exponential backoff
 - `src/logging_config.py` – Structured logging (text or JSON)
 - `src/excluded_dois.py` – Publications removed on purpose
+- `src/time_budget.py` – Overall time limit for the upstream requests of one API request
 
 Output JSON includes `schema_version` and `last_fetched`.
 
@@ -347,13 +348,17 @@ and `/humans.txt`.
 | `/scholar/<id>` | GET | Get scholar data by ID (e.g. `/scholar/ynWS968AAAAJ`) |
 | `/scholar/<id>/gscholar` | GET | Profile and citation totals without publications; `?include_publications=1` includes them |
 | `/scholar/<id>/publications` | GET | Publications page; `?limit=50&offset=0` (maximum limit 200) |
-| `/altmetric/<doi>` | GET | Altmetric score for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu |
-| `/google-citations/<doi>` | GET | Google Scholar citation count for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu |
-| `/crossref/<doi>` | GET | Crossref works API data for a DOI (cached 1 month). 404 if not found |
+| `/altmetric/<doi>` | GET | Altmetric score for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu, 503 if that cannot be checked |
+| `/google-citations/<doi>` | GET | Google Scholar citation count for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu, 503 if that cannot be checked |
+| `/crossref/<doi>` | GET | Crossref works API data for a DOI (cached 1 month). 404 if not found, 503 if Crossref is unavailable |
+
+A 503 means an upstream outage stopped the lookup and nothing is cached, so it says nothing about the publication; its `Retry-After` header gives the seconds to wait (300), and it is sent with `Cache-Control: no-store`. 401 and 404 are kept for definite answers.
 
 Clients may cache a DOI response for 1 day, or for 5 minutes when `last_fetched_result` is `error` or `blocked`.
 
 The three DOI endpoints ignore `?refresh=1` and serve from cache as usual, unless the server sets `ALLOW_REFRESH=1`.
+
+A DOI request has 17 seconds for all of its upstream lookups (Crossref, Altmetric, Google Scholar and every proxy attempt), so previously cached data arrives before the website gives up at 20 seconds. Within that time Crossref is limited to 8 seconds and each proxy attempt to 5, and a proxy that has timed out is not tried again for the same request. When the lookup cannot finish, previously cached data is served as after any other failed lookup, and the daily revalidation job retries it with no overall limit, 30 seconds per attempt and the full proxy chain.
 
 ### Environment variables
 
