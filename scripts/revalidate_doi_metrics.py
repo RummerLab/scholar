@@ -22,7 +22,7 @@ import sys
 # Show progress immediately when run via docker exec (no TTY) or cron
 print("Loading revalidation script...", file=sys.stderr, flush=True)
 
-from common import PROJECT_ROOT, setup_script  # noqa: E402
+from common import scholar_data_dir, setup_script  # noqa: E402
 
 setup_script()
 
@@ -34,6 +34,8 @@ STALE_RUN_MINIMUM = 10
 SCHOLAR_BLOCKED_ALL_PROXIES = "blocked requests on all proxies"
 
 from src.doi_utils import normalize_doi  # noqa: E402
+from src.excluded_dois import load_exclusions  # noqa: E402
+from src.logging_config import setup_logging  # noqa: E402
 from src.scholar_citations import (  # noqa: E402
     _authors_contain_allowed,
     fetch_altmetric_score,
@@ -46,20 +48,7 @@ from src.scholar_citations import (  # noqa: E402
     scholar_fetched_at,
 )
 
-
-# Unbuffered logging so output appears immediately when run via docker exec / cron
-class _FlushingHandler(logging.StreamHandler):
-    def emit(self, record):
-        super().emit(record)
-        self.flush()
-
-
-_level = os.environ.get("LOG_LEVEL", "INFO").upper()
-logging.root.setLevel(getattr(logging, _level, logging.INFO))
-logging.root.handlers.clear()
-_h = _FlushingHandler(sys.stderr)
-_h.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
-logging.root.addHandler(_h)
+setup_logging()
 log = logging.getLogger(__name__)
 
 
@@ -67,10 +56,7 @@ def _all_dois_from_scholar_data() -> set[str]:
     """Collect DOIs from scholar_data JSON files for Rummer, Bergseth, Wu only (others 401)."""
     from src.path_safety import safe_path_under
 
-    data_dir = os.environ.get("SCHOLAR_DATA_DIR", "scholar_data")
-    if not os.path.isabs(data_dir):
-        data_dir = os.path.join(PROJECT_ROOT, data_dir)
-    data_dir = os.path.abspath(data_dir)
+    data_dir = scholar_data_dir()
     dois: set[str] = set()
     if not os.path.isdir(data_dir):
         return dois
@@ -112,17 +98,19 @@ def _unanswered(found: bool, *results: object) -> bool:
 
 def main() -> int:
     log.info("Starting revalidation: loading DOIs from scholar_data and cache state")
-    all_dois = _all_dois_from_scholar_data()
+    # Removed DOIs must not come back, even if an API request has cached them again
+    excluded = load_exclusions(scholar_data_dir())
+    all_dois = _all_dois_from_scholar_data() - excluded
     successful = list_cached_successful_dois()
-    with_warning = list_cached_dois_with_warning()
+    with_warning = list_cached_dois_with_warning() - excluded
     with_scholar_cache = list_cached_dois_with_scholar_cache()
-    stale = list_cached_successful_dois_older_than(STALE_SECONDS)
+    stale = list_cached_successful_dois_older_than(STALE_SECONDS) - excluded
 
     # Phase 1 (every run): no scholar cache yet + blocked/warning — refetch. Skip DOIs that already have scholar cache (e.g. 401) so they are not refetched every run.
     missing = all_dois - with_scholar_cache
     refetch = missing | with_warning
     # An Altmetric-only warning must not force a Scholar lookup, which risks a block
-    scholar_due = missing | list_cached_dois_with_warning(("scholar_",))
+    scholar_due = missing | (list_cached_dois_with_warning(("scholar_",)) - excluded)
 
     if not all_dois:
         log.info("No DOIs found in scholar_data (empty or missing directory)")

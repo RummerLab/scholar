@@ -70,7 +70,7 @@ docker compose ps
 curl --fail http://localhost:8000/health
 ```
 
-Keep your existing `.env` and `google-credentials.json`. The Compose project name, container names, port **8000**, and named volumes are unchanged, so running these commands from the same directory preserves existing scholar data, caches, and downloads. If you previously used `-p` or `COMPOSE_PROJECT_NAME`, keep that same project name. Do not remove the volumes. `--remove-orphans` removes the obsolete, exited base service. For a new installation, copy `.env.template` to `.env` and supply your Google credentials before starting.
+Keep your existing `.env` and `google-credentials.json`. The Compose project name, container names, port **8000**, and named volumes are unchanged, so running these commands from the same directory preserves existing scholar data and caches. If you previously used `-p` or `COMPOSE_PROJECT_NAME`, keep that same project name. Do not remove the volumes. `--remove-orphans` removes the obsolete, exited base service. For a new installation, copy `.env.template` to `.env` and supply your Google credentials before starting.
 
 If either image returns an authentication error, the package owner must make **both** packages public under the RummerLab organization’s Packages → package → Package settings → Change visibility. GHCR packages are initially private even for public repositories ([GitHub documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)). Alternatively, use `docker login ghcr.io` with a classic GitHub token with `read:packages`; private pulls by Watchtower also require its registry authentication configuration ([Watchtower documentation](https://containrrr.dev/watchtower/private-registries/)). No registry token belongs in the repository or image.
 
@@ -228,7 +228,7 @@ docker exec scholar_web python -u scripts/revalidate_doi_metrics.py
 
 A DOI skipped because Scholar is blocked is left as it was, including `last_fetch`. The script exits with status 1 only when no DOI it tried could be checked (each raised an error, or returned no data because a lookup failed); old data kept during a block or outage does not count as a failure.
 
-To **remove DOIs from the data and cache** so they no longer appear or get refetched, run `scripts/remove_dois_from_data_and_cache.py DOI [DOI ...]` (e.g. `docker exec scholar_web python scripts/remove_dois_from_data_and_cache.py 10.1093/conphys/coab030 10.14288/1.0071389`).
+To **remove DOIs from the data and cache** so they no longer appear or get refetched, run `scripts/remove_dois_from_data_and_cache.py DOI [DOI ...]` (e.g. `docker exec scholar_web python scripts/remove_dois_from_data_and_cache.py 10.1093/conphys/coab030 10.14288/1.0071389`). The DOIs, and the Scholar IDs of the publications removed, are added to `scholar_data/excluded_dois.txt`, which later scrapes and revalidation runs honour. To undo a removal, delete its lines from that file; the publication returns on the next full scrape. The `/altmetric`, `/google-citations` and `/crossref` endpoints still answer requests for an excluded DOI.
 
 Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy chain is retried instead of returning a cached warning; the exception is a Phase 1 retry for a DOI whose only warning is from Altmetric, which leaves Scholar alone. If Scholar blocks the request, returns a page that is not a search result (such as a consent wall) or the request fails, a previously cached citation count is kept. A count is only read from a result whose title matches the Crossref title; if neither the DOI nor the title search lists the article, the previous count is also kept, with `last_fetched_result` set to `not_found`. The forced lookup also refetches Crossref, and Phase 2 forces a Crossref refetch of its own. If Crossref is unavailable (network error, rate limit, server error or unreadable response), previously successful Crossref data, citation counts and Altmetric data are kept, even when expired, and Crossref is asked again later; only a 404 or 410 from Crossref is treated as not found. Altmetric is not forced. If the Altmetric page cannot be read (network error, blocked or rate-limited request, server error or unrecognised page), previously successful Altmetric data is kept, even when expired; a DOI with no previous data is returned with a null score. Either is retried by the first API request or daily run after 12 hours. Only a 404 or 410 from Altmetric is treated as not tracked. Altmetric's counts, and sometimes the score, come from a second (badge) request. If that fails for any reason, including a 404, values read from the page are used, the rest keep their previously cached values, and the entry is retried after 12 hours in the same way. A blocked Altmetric request (403, 429 or a server error) is retried through the next proxy. Run manually after fixing proxies to fill in missing DOIs.
 
@@ -245,6 +245,7 @@ Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy 
 - `src/config.py` – Config loaded from `.env`
 - `src/retry.py` – Retry decorator with exponential backoff
 - `src/logging_config.py` – Structured logging (text or JSON)
+- `src/excluded_dois.py` – Publications removed on purpose
 
 Output JSON includes `schema_version` and `last_fetched`.
 
@@ -357,16 +358,16 @@ The three DOI endpoints ignore `?refresh=1` and serve from cache as usual, unles
 - `CACHE_DIR` – HTTP cache directory (default: `cache`)
 - `CACHE_EXPIRE_SECONDS` – Cache expiry (default: 30 days)
 - `ALLOW_REFRESH` – Set to `1` to let `?refresh=1` bypass the cache on `/altmetric`, `/google-citations` and `/crossref` (default: off; local development only, as any caller could then force upstream fetches)
-- `FRESH_DATA_SECONDS` – Skip full fetch if data is newer (default: 7 days; `.env.template` sets 23 hours)
+- `FRESH_DATA_SECONDS` – Skip full fetch if data is newer (default: 7 days; `.env.template` sets 20 hours, so that the daily run is not skipped when start times move)
 - `SCRAPE_TIMEOUT_SECONDS` – Time limit for one scholar's fetch (default: 14400, 4 hours; `0` disables). See [Scraper runs](#scraper-runs)
 - `ALLOW_PUBLICATION_SHRINK` – Set to `1` for one run to accept a much shorter publication list (default: off). See [Scraper runs](#scraper-runs)
-- `MAX_RETRIES`, `RETRY_BASE_DELAY` – Retry settings for Scholar/DOI APIs
 - `COAUTHOR_DELAY`, `PUBLICATION_DELAY` – Rate limiting (seconds)
 - `LOG_FORMAT` – Set to `json` for structured JSON logs (e.g. in Docker)
+- `LOG_LEVEL` – Logging level (default: `INFO`). Messages go to stdout; no log files are written by the application
 
 ## Scraper runs
 
-`python main.py <id>` fetches the profile, every publication and then every coauthor, and writes `scholar_data/<id>.json` once, when the run completes. `last_fetched` is the time that run started.
+`python main.py <id>` fetches the profile, every publication and then every coauthor (profile totals only, not their publications), and writes `scholar_data/<id>.json` once, when the run completes. `last_fetched` is the time that run started.
 
 - **Progress** is saved to `scholar_data/<id>.checkpoint`, which the API never lists or serves. A run that is killed or times out leaves the served file as it was, and the next run continues from the checkpoint (records over 7 days old are fetched again). Delete the file to start over.
 - **Matching:** the current Scholar listing decides which publications exist and their order. Stored DOIs are matched on `author_pub_id` and reused without requests; blank links are looked up again, and a stored DOI with a publisher addition is corrected. Publications with no DOI are searched for again on each completed run.

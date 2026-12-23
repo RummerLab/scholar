@@ -1,56 +1,55 @@
-import numpy as np
+"""Format Scholar author strings as "Surname, I. I., Surname, I."."""
+
+# Lower-case words that belong to the surname after them ("de Boer", "van der Meer")
+_PARTICLES = frozenset("al bin da das de del den der di do dos du la le ten ter van von".split())
+# A longer run of capitals is read as a name, not as initials
+_MAX_COMPACT_INITIALS = 3
 
 
-# https://stackoverflow.com/questions/41005700/function-that-returns-capitalized-initials-of-name
-def initialize(fullname):
-    if not fullname or not isinstance(fullname, str):
-        return ""
-    xs = fullname.strip()
-    name_list = xs.split()
-    if not name_list:
-        return ""
-    surname = name_list[-1]
-    initials = ""
-    for name in name_list:  # go through each name
-        if name != surname:
-            initials += name[0].upper() + "."
-            if name != name_list[-2]:
-                initials += " "  # append a space except for the end one
-        else:
-            initials = surname.title() + ", " + initials  # prepend the surname
+def _initials_of(word: str, mixed_case: bool) -> list[str]:
+    """Initials of one given name: "John" is J, while "JL", "J.L." and "J-L" are J and L."""
+    initials = []
+    for part in word.split("."):
+        letters = "".join(char for char in part if char.isalpha())
+        if mixed_case and letters.isupper() and len(letters) <= _MAX_COMPACT_INITIALS:
+            initials.extend(letters)
+        elif letters:
+            initials.append(letters[0].upper())
     return initials
 
 
-# Get authors in a usable format
-def standardise_authors(authors):  # prettify_authors
+def _surname_start(words: list[str]) -> int:
+    start = len(words) - 1
+    while start > 0 and words[start - 1] in _PARTICLES:
+        start -= 1
+    # "Anna Van der Meer": the capitalised particle belongs to the surname too
+    if start < len(words) - 1 and start > 1 and words[start - 1].lower() in _PARTICLES:
+        start -= 1
+    return start
+
+
+# Based on https://stackoverflow.com/questions/41005700/function-that-returns-capitalized-initials-of-name
+def initialize(fullname: str | None) -> str:
+    """Return one name as "Surname, I. I.", keeping the surname's capitals if it has any."""
+    if not fullname or not isinstance(fullname, str):
+        return ""
+    words = fullname.split()
+    if not words:
+        return ""
+    start = _surname_start(words)
+    last = words[-1]
+    if last.isupper() or last.islower():
+        last = last.title()
+    surname = " ".join([*words[start:-1], last])
+    mixed_case = any(char.islower() for char in fullname)
+    initials = [i for word in words[:start] for i in _initials_of(word, mixed_case)]
+    return f"{surname}, " + " ".join(f"{initial}." for initial in initials)
+
+
+def standardise_authors(authors: str | None) -> str:
+    """Format a Scholar author list, whose names are separated by " and "."""
     if authors is None:
         return ""
-    author_list = authors.lower().split(" and ")
-    authors = ""
-    for a in author_list:
-        if a != author_list[0]:
-            authors += ", "
-        authors += initialize(a)
-        # et al.
-    return authors
-
-
-# https://stackabuse.com/levenshtein-distance-and-text-similarity-in-python/
-def levenshtein(seq1, seq2):
-    size_x = len(seq1) + 1
-    size_y = len(seq2) + 1
-    matrix = np.zeros((size_x, size_y))
-    for x in range(size_x):
-        matrix[x, 0] = x
-    for y in range(size_y):
-        matrix[0, y] = y
-
-    for x in range(1, size_x):
-        for y in range(1, size_y):
-            if seq1[x - 1] == seq2[y - 1]:
-                matrix[x, y] = min(matrix[x - 1, y] + 1, matrix[x - 1, y - 1], matrix[x, y - 1] + 1)
-            else:
-                matrix[x, y] = min(
-                    matrix[x - 1, y] + 1, matrix[x - 1, y - 1] + 1, matrix[x, y - 1] + 1
-                )
-    return matrix[size_x - 1, size_y - 1]
+    # A name without initials must not leave ", , " in the list
+    names = (initialize(name).rstrip(", ") for name in authors.split(" and "))
+    return ", ".join(name for name in names if name)
