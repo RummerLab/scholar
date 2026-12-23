@@ -276,7 +276,8 @@ def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict |
     Fetch the raw Crossref works API response for a DOI.
     Returns the full JSON body (status, message-type, message), or None if Crossref
     does not have the DOI. Raises CrossrefUnavailableError on any other failure.
-    HTTP responses are cached by the session (30 days); force_refresh uses a direct request.
+    HTTP responses are cached by the session (30 days); force_refresh sends a real request
+    and replaces the cached response.
     """
     doi = normalize_doi(doi)
     try:
@@ -286,10 +287,8 @@ def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict |
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
         }
-        if force_refresh:
-            resp = requests.get(url, headers=headers, timeout=30)
-        else:
-            resp = _crossref_session.get(url, headers=headers, timeout=30)
+        # Not requests.get: src.cache_config patches it to serve cached responses.
+        resp = _crossref_session.get(url, headers=headers, timeout=30, force_refresh=force_refresh)
         if not resp.ok:
             logger.warning(
                 "Crossref works API failed for DOI %s: HTTP %s %s",
