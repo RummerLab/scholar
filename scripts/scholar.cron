@@ -1,0 +1,5 @@
+# /etc/cron.d format: the sixth field is the user. Times are UTC unless the image says otherwise.
+# Runs as root to read the container environment and write to `docker logs`;
+# cron_job.py runs the jobs themselves as app_user.
+0 0 * * * root /usr/local/bin/python -I -u /usr/local/lib/scholar/cron_job.py scrape >>/proc/1/fd/1 2>&1
+0 2 * * * root /usr/local/bin/python -I -u /usr/local/lib/scholar/cron_job.py revalidate >>/proc/1/fd/1 2>&1

@@ -76,9 +76,9 @@ jobs:
           '
           docker run --rm --network none --entrypoint sh "$IMAGE-cron:$TAG" -ec '
           test -x /usr/sbin/cron
-          crontab -u app_user -l | grep "main.py ynWS968AAAAJ"
-          crontab -u app_user -l | grep "scripts/revalidate_doi_metrics.py"
           '
+      - name: Verify scheduled jobs run under cron
+        run: python -m tests.smoke_cron --image "$IMAGE-cron:$TAG"
       - name: Log in to GHCR
         if: inputs.publish
         uses: docker/login-action@v4
