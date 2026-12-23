@@ -3,8 +3,10 @@
 Revalidate DOI metrics cache: refetch missing/blocked every run; revalidate stale weekly.
 
 Run daily via cron. Phase 1 (every run): warm Crossref cache and fetch DOIs with no
-cache or with a warning/blocked cache. Phase 2 (cache older than 7 days): refresh
-Crossref cache (1-month) and revalidate scholar/altmetric. Crossref data is shared
+Scholar cache or with a warning/blocked cache. Phase 2 (Scholar cache older than 7 days):
+refresh Crossref cache (1-month) and revalidate scholar/altmetric, oldest first and
+capped per run so a backlog drains over several days. Exits 1 only when no DOI could be
+checked. Crossref data is shared
 by the /crossref endpoint and by Altmetric/Google Scholar (author check and title).
 Uses force_refresh for Scholar so we actually try the proxy chain each run (otherwise
 cached warning returns immediately and SOCKS5 is never tried). Uses TOR_PROXY first
@@ -13,6 +15,7 @@ cached warning returns immediately and SOCKS5 is never tried). Uses TOR_PROXY fi
 
 import json
 import logging
+import math
 import os
 import sys
 
@@ -24,11 +27,15 @@ from common import PROJECT_ROOT, setup_script  # noqa: E402
 setup_script()
 
 STALE_SECONDS = 7 * 24 * 60 * 60  # 7 days
+# A fifth of the Scholar entries per daily run: a week's share plus headroom
+STALE_RUN_DIVISOR = 5
+STALE_RUN_MINIMUM = 10
 # When Scholar returns this warning, skip Scholar for the rest of the run (still do Altmetric)
 SCHOLAR_BLOCKED_ALL_PROXIES = "blocked requests on all proxies"
 
 from src.doi_utils import normalize_doi  # noqa: E402
 from src.scholar_citations import (  # noqa: E402
+    _authors_contain_allowed,
     fetch_altmetric_score,
     fetch_crossref_for_api,
     fetch_google_scholar_citations,
@@ -36,7 +43,7 @@ from src.scholar_citations import (  # noqa: E402
     list_cached_dois_with_warning,
     list_cached_successful_dois,
     list_cached_successful_dois_older_than,
-    touch_scholar_cache,
+    scholar_fetched_at,
 )
 
 
@@ -54,10 +61,6 @@ _h = _FlushingHandler(sys.stderr)
 _h.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
 logging.root.addHandler(_h)
 log = logging.getLogger(__name__)
-
-
-# Only revalidate DOIs from these authors (matches Crossref allowlist; others get 401)
-REVALIDATION_AUTHOR_NAMES = ("Rummer", "Bergseth", "Wu")
 
 
 def _all_dois_from_scholar_data() -> set[str]:
@@ -83,13 +86,28 @@ def _all_dois_from_scholar_data() -> set[str]:
         except (json.JSONDecodeError, OSError):
             continue
         author_name = (data.get("name") or "").strip()
-        if not any(allowed.lower() in author_name.lower() for allowed in REVALIDATION_AUTHOR_NAMES):
+        if not _authors_contain_allowed([author_name]):
             continue
         for pub in data.get("publications") or []:
             doi = (pub.get("doi") or "").strip()
             if doi:
                 dois.add(normalize_doi(doi))
     return dois
+
+
+def _oldest_first(dois: set[str]) -> list[str]:
+    """DOIs never looked up on Scholar first, then by the age of their last attempt."""
+
+    def key(doi: str) -> tuple[float, str]:
+        fetched = scholar_fetched_at(doi)
+        return (fetched.timestamp() if fetched else 0.0, doi)
+
+    return sorted(dois, key=key)
+
+
+def _unanswered(found: bool, *results: object) -> bool:
+    """True if nothing was found because a lookup failed, not because the answer was no."""
+    return not found and any(getattr(r, "last_fetched_result", None) == "error" for r in results)
 
 
 def main() -> int:
@@ -101,7 +119,7 @@ def main() -> int:
     stale = list_cached_successful_dois_older_than(STALE_SECONDS)
 
     # Phase 1 (every run): no scholar cache yet + blocked/warning — refetch. Skip DOIs that already have scholar cache (e.g. 401) so they are not refetched every run.
-    missing = all_dois - successful - with_scholar_cache
+    missing = all_dois - with_scholar_cache
     refetch = missing | with_warning
     # An Altmetric-only warning must not force a Scholar lookup, which risks a block
     scholar_due = missing | list_cached_dois_with_warning(("scholar_",))
@@ -120,8 +138,13 @@ def main() -> int:
 
     total_ok = 0
     total_fail = 0
-    refetch_list = sorted(refetch)
-    stale_list = sorted(stale)
+    errors = 0  # DOIs that raised or could not be checked at all
+    refetch_list = _oldest_first(refetch)
+    cap = max(
+        STALE_RUN_MINIMUM,
+        math.ceil(len(list_cached_successful_dois_older_than(0)) / STALE_RUN_DIVISOR),
+    )
+    stale_list = _oldest_first(stale)[:cap]
     skip_scholar = False  # set when Scholar is blocked on all proxies; skip Scholar for rest of run
 
     if refetch_list:
@@ -136,13 +159,13 @@ def main() -> int:
                 # Warm Crossref cache (1-week) so Altmetric/Scholar use it
                 fetch_crossref_for_api(doi, force_refresh=False)
                 a = fetch_altmetric_score(doi, force_refresh=False)
+                s = None
                 if doi not in scholar_due:
                     s_found = False
                     s_warning = None
                 elif skip_scholar:
                     s_found = False
                     s_warning = None
-                    touch_scholar_cache(doi)
                 else:
                     # Force refresh so we actually try proxies (otherwise cached warning returns immediately)
                     s = fetch_google_scholar_citations(doi, force_refresh=True)
@@ -165,24 +188,29 @@ def main() -> int:
                 else:
                     total_fail += 1
                     log.info("Phase 1 [%d/%d] %s - fail (no data)", i, len(refetch_list), doi)
+                errors += _unanswered(a.found or s_found, a, s)
             except Exception as e:
+                errors += 1
                 total_fail += 1
                 log.warning("Phase 1 [%d/%d] %s - error: %s", i, len(refetch_list), doi, e)
         log.info("Phase 1 done: %d ok, %d failed", total_ok, total_fail)
 
     phase2_ok = 0
     phase2_fail = 0
+    # Try Scholar again: one DOI that always fails must not stop the weekly refresh
+    skip_scholar = False
     if stale_list:
         log.info("Phase 2: revalidating %d DOIs with cache older than 7 days", len(stale_list))
         for i, doi in enumerate(stale_list, 1):
             try:
-                # Refresh Crossref cache (1-week) for stale DOIs
-                fetch_crossref_for_api(doi, force_refresh=True)
+                # Refresh Crossref cache for stale DOIs, unless Scholar is skipped: they
+                # stay stale, and would be refetched on every run of a block
+                fetch_crossref_for_api(doi, force_refresh=not skip_scholar)
                 a = fetch_altmetric_score(doi, force_refresh=False)
+                s = None
                 if skip_scholar:
                     s_found = False
                     s_warning = None
-                    touch_scholar_cache(doi)
                 else:
                     s = fetch_google_scholar_citations(doi, force_refresh=True)
                     s_found = s.found
@@ -206,7 +234,9 @@ def main() -> int:
                     phase2_fail += 1
                     total_fail += 1
                     log.info("Phase 2 [%d/%d] %s - fail (no data)", i, len(stale_list), doi)
+                errors += _unanswered(a.found or s_found, a, s)
             except Exception as e:
+                errors += 1
                 phase2_fail += 1
                 total_fail += 1
                 log.warning("Phase 2 [%d/%d] %s - error: %s", i, len(stale_list), doi, e)
@@ -219,6 +249,10 @@ def main() -> int:
         len(refetch_list),
         len(stale_list),
     )
+    checked = len(refetch_list) + len(stale_list)
+    if checked and errors == checked:
+        log.error("No DOI could be checked")
+        return 1
     return 0
 
 

@@ -259,7 +259,8 @@ def test_author_validation_through_metric_routes(client, monkeypatch, family):
         return_value=SimpleNamespace(
             ok=True,
             url="https://scholar.google.com/scholar",
-            text='<div class="gs_r"><a href="/scholar?cites=123">Cited by 42</a></div>',
+            text='<div class="gs_r"><h3 class="gs_rt"><a href="/a">Synthetic paper</a></h3>'
+            '<a href="/scholar?cites=123">Cited by 42</a></div>',
         )
     )
     monkeypatch.setattr("src.altmetric._get_with_proxy_retries", altmetric)
