@@ -179,9 +179,33 @@ def merge_stored(listed: dict[str, Any], stored: dict[str, Any] | None) -> dict[
     """The stored record, else the listing entry, with what the listing says now."""
     record = with_listing_fields(stored if stored is not None else listed, listed)
     if stored is not None and "bib" in listed:  # coauthors have none
+        current = copy.deepcopy(listed["bib"])
         kept = {key: value for key, value in (stored.get("bib") or {}).items() if value}
-        record["bib"] = copy.deepcopy(listed.get("bib") or {}) | kept
+        record["bib"] = current | kept
+        # A record with neither a Scholar page nor Crossref details is only an old listing
+        if not stored.get("filled") and stored.get("details_source") != "crossref":
+            if _is_truncated(current.get("title")):
+                current.pop("title")
+            record["bib"] |= {key: value for key, value in current.items() if value}
     return record
+
+
+def _is_truncated(title: Any) -> bool:
+    return str(title or "").endswith(("\u2026", "..."))
+
+
+def _listing_changed(listed: dict[str, Any], stored: dict[str, Any] | None) -> bool:
+    """
+    True if a record completed from Crossref was matched to a listing that now says
+    something else, such as the journal version of what was a preprint.
+    """
+    if not stored or stored.get("filled") or stored.get("details_source") != "crossref":
+        return False
+    now, then = listed.get("bib") or {}, stored.get("bib") or {}
+    if any(str(now.get(key) or "") != str(then.get(key) or "") for key in ("citation", "pub_year")):
+        return True
+    title = now.get("title")
+    return not _is_truncated(title) and title_key(title) != title_key(then.get("title"))
 
 
 class CrossrefFallback:
@@ -199,24 +223,35 @@ class CrossrefFallback:
     ) -> tuple[dict[str, Any], bool]:
         """Return the record to publish, and False if it needed Crossref and could not ask."""
         record = merge_stored(listed, stored)
-        bib = record.setdefault("bib", {})
-        title = str((listed.get("bib") or {}).get("title") or "")
-        citation = str((listed.get("bib") or {}).get("citation") or "")
-        has_details = bool(bib.get("author"))
-        venue = _split_citation(citation)[0]
-        stored_venue = str(bib.get("journal") or "")
-        year = _listing_year(listed.get("bib") or {})
+        if _listing_changed(listed, stored):
+            # Replace the old match as a whole or not at all, so versions are never mixed
+            matched = merge_stored(listed, None)
+            matched.setdefault("bib", {})
+            self._look_up(listed, matched, has_details=True)
+            return (matched if matched.get("doi") else record), True
+
+        has_details = bool(record.setdefault("bib", {}).get("author"))
+        if has_details and record.get("doi"):
+            return record, True
+        return record, self._look_up(listed, record, has_details)
+
+    def _look_up(self, listed: dict[str, Any], record: dict[str, Any], has_details: bool) -> bool:
+        """Fill ``record`` from Crossref. False if it has no details and could not ask."""
+        bib = listed.get("bib") or {}
+        title = str(bib.get("title") or "")
+        citation = str(bib.get("citation") or "")
+        year = _listing_year(bib)
+        stored_venue = str(record["bib"].get("journal") or "")
         family = self.scholar_name.split()[-1] if self.scholar_name else ""
         context = f"{year}|{citation}"
         if (
-            (has_details and record.get("doi"))
-            or not title
+            not title
             or not family
-            or is_conference_venue(venue)
+            or is_conference_venue(_split_citation(citation)[0])
             or is_conference_venue(stored_venue)
             or is_recent_miss(title, family, context)
         ):
-            return record, True
+            return True
 
         def choose(works: list[dict[str, Any]]) -> dict[str, Any] | None:
             work = choose_work(works, title, year, citation, self.scholar_name)
@@ -232,11 +267,11 @@ class CrossrefFallback:
         except CrossrefUnavailableError:
             self._failures_in_a_row += 1
             self.failed += not has_details
-            return record, has_details
+            return has_details
         self._failures_in_a_row = 0
         if work is not None:
             _fill_gaps(record, work)
-        return record, True
+        return True
 
 
 def _fill_gaps(record: dict[str, Any], work: dict[str, Any]) -> None:

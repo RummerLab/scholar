@@ -434,3 +434,93 @@ def test_work_with_an_unexpected_shape_does_not_crash_the_run(blocked):
 def test_doi_search_ignores_a_malformed_item(blocked):
     blocked.crossref.works = [work("A", author=None)]
     assert cr.search_doi_by_title(TITLES["A"], "Rummer") is None
+
+
+def profile_page(*keys, more=False):
+    rows = "".join(
+        f'<tr class="gsc_a_tr"><td><a class="gsc_a_at" href="/citations?citation_for_view='
+        f'{SCHOLAR_ID}:{key}">Paper {key}</a></td><td class="gsc_a_h">2014</td></tr>'
+        for key in keys
+    )
+    disabled = "" if more else "disabled"
+    return (
+        f'<html><link rel="canonical" href="https://x/citations?user={SCHOLAR_ID}">'
+        f'<div id="gsc_prf_in">Jodie L Rummer</div><table>{rows}</table>'
+        f'<button id="gsc_bpf_more" {disabled}></button></html>'
+    )
+
+
+def fill_profile(monkeypatch, page_for):
+    monkeypatch.setattr(Navigator(), "_get_page", page_for)
+    author = {
+        "container_type": "Author",
+        "scholar_id": SCHOLAR_ID,
+        "source": "AUTHOR_PROFILE_PAGE",
+        "filled": [],
+    }
+    with detect_block_pages():
+        return scholarly.fill(author, sections=["publications", "public_access"])
+
+
+def test_blocked_mandates_list_does_not_lose_the_profile(monkeypatch):
+    author = fill_profile(
+        monkeypatch, lambda url: CHECK_PAGE if "list_mandates" in url else profile_page("A", "B")
+    )
+    assert [p["bib"]["title"] for p in author["publications"]] == ["Paper A", "Paper B"]
+
+
+@pytest.mark.parametrize("blocked_url", ["pagesize", "cstart"])
+def test_blocked_profile_listing_page_is_a_block(monkeypatch, blocked_url):
+    with pytest.raises(ScholarBlockedError):
+        fill_profile(
+            monkeypatch,
+            lambda url: CHECK_PAGE if blocked_url in url else profile_page("A", more=True),
+        )
+
+
+def preprint_then_published(blocked):
+    blocked.fake.rows = [entry("A", citation="bioRxiv, 2014.01.01.000001, 2014")]
+    blocked.crossref.works = [preprint()]
+    assert blocked.run() == 0
+    first = blocked.pubs()["A"]
+    assert first["doi"] == "10.1101/pre"
+    blocked.fake.rows = [entry("A", 9, year="2015", citation="Journal J 1 (2), 3-9, 2015")]
+    blocked.crossref.works = [preprint(), work("A", year=2015)]
+    return first
+
+
+def test_new_version_in_the_listing_replaces_the_crossref_details(blocked):
+    preprint_then_published(blocked)
+
+    assert blocked.run() == 0
+
+    record = blocked.pubs()["A"]
+    assert record["doi"] == "10.1234/a"
+    assert record["doi_link"] == "https://doi.org/10.1234/a"
+    assert record["pub_url"] == "https://publisher.test/A"
+    assert record["bib"]["journal"] == "Journal J"
+    assert record["bib"]["pub_year"] == 2015
+    assert record["bib"]["citation"] == "Journal J 1 (2), 3-9, 2015"
+
+
+@pytest.mark.parametrize("outcome", ["unmatched", "crossref down"])
+def test_versions_are_never_mixed(blocked, outcome):
+    first = preprint_then_published(blocked)
+    blocked.crossref.works = []
+    blocked.crossref.down = outcome == "crossref down"
+
+    assert blocked.run() == 0
+
+    assert blocked.pubs()["A"] == first | {"num_citations": 9}
+
+
+def test_listing_only_record_follows_the_listing(blocked):
+    blocked.crossref.works = []
+    blocked.fake.rows = [entry("A", year="2014")]
+    assert blocked.run() == 0
+    blocked.fake.rows = [entry("A", year="2015", citation="New venue, 2015")]
+
+    assert blocked.run() == 0
+
+    bib = blocked.pubs()["A"]["bib"]
+    assert (bib["pub_year"], bib["citation"]) == ("2015", "New venue, 2015")

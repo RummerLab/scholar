@@ -141,15 +141,18 @@ def get_doi_from_title(pub_title, author):
     last_scraped[domain] = time.time()
 
     # Iterating can fail too, as search() is a generator
-    number = 0
+    number, unchecked = 0, False
     try:
         for number, result in enumerate(search(pub_title), start=1):
             print_warn(f"Getting DOI from Google Search result {result}")
             try:
                 doi = get_doi(result, author)
-                if doi and _doi_has_title(doi, result, pub_title):
+                matched = _doi_has_title(doi, result, pub_title) if doi else False
+                if matched:
                     return doi
+                unchecked = unchecked or matched is None
             except Exception as e:
+                unchecked = True
                 print_warn(f"Skipping Google Search result {result}: {e}")
             if number >= GOOGLE_MAX_RESULTS:
                 break
@@ -157,10 +160,10 @@ def get_doi_from_title(pub_title, author):
         print_error(f"Google Search fallback failed for {pub_title[:60]}: {e}")
         google_search_budget.stop()
         return None
-    if number:
-        google_search_budget.record_miss(pub_title, author_last)
-    else:  # googlesearch returns nothing at all when Google blocks it
+    if not number:  # googlesearch returns nothing at all when Google blocks it
         google_search_budget.stop()
+    elif not unchecked:
+        google_search_budget.record_miss(pub_title, author_last)
     return None
 
 
@@ -168,6 +171,7 @@ def _doi_has_title(doi, url, pub_title):
     """
     True if Crossref's record for the DOI has this title. A DOI that Crossref does not
     have (such as a DataCite one) is checked against the title of the page instead.
+    None if Crossref is unavailable, so that nothing is known.
     """
     from .crossref import (
         CrossrefUnavailableError,
@@ -179,7 +183,7 @@ def _doi_has_title(doi, url, pub_title):
         record = get_crossref_works_response(doi)
     except CrossrefUnavailableError:
         print_warn(f"Cannot check the title of {doi}: Crossref is unavailable")
-        return False
+        return None
 
     if record:
         matched = work_title_matches(record.get("message") or {}, pub_title)

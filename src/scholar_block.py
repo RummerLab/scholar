@@ -39,8 +39,8 @@ def detect_block_pages() -> Iterator[None]:
 
     def checked(url: str) -> Any:
         soup = get_soup(url)
-        # A publication's mandates page is optional: keep the details already parsed
-        if "view_mandate" not in url and is_block_page(soup):
+        # Public access mandates (their own pages) are optional: keep what was parsed
+        if "mandate" not in url and is_block_page(soup):
             raise ScholarBlockedError(f"Google Scholar asked for verification: {url}")
         return soup
 
