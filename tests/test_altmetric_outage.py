@@ -277,6 +277,16 @@ def test_failed_embed_keeps_previous_counts_and_score(monkeypatch, reply):
     assert _ttl() <= timedelta(hours=12)
 
 
+def test_failed_embed_keeps_a_score_cached_without_details(monkeypatch):
+    _seed({"found": True, "score": 5, "details": None}, expired=True)
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert (result.score, result.details["score"], _entry()["score"]) == (5, 5, 5)
+
+
 def test_values_on_the_page_win_over_old_ones_when_the_embed_fails(monkeypatch):
     _seed(OLD_TRACKED, expired=True)
     _allowed_author(monkeypatch)

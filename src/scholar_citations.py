@@ -624,7 +624,10 @@ def _keep_previous_altmetric(
         score = previous.get("score") if previous else None
         details = previous.get("details") if previous else {"doi": doi, "score": None}
     else:
-        old = (previous.get("details") if previous else None) or {}
+        old = {}
+        if previous:
+            # An entry can hold a score without details
+            old = {**(previous.get("details") or {}), "score": previous.get("score")}
         details = dict(partial)
         for field in _ALTMETRIC_EMBED_FIELDS:
             if details.get(field) is None:
