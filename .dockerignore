@@ -43,7 +43,6 @@ google-credentials.json
 docs/
 *.md
 tests/
-cron.sh
 
 # Docker meta (not needed inside image)
 Dockerfile*

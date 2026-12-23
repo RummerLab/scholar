@@ -32,6 +32,10 @@ Or: `python -m ruff check . --fix && python -m ruff format .`
 - `ruff format .` — format
 - Fix any remaining Ruff issues before finishing
 
+## Scheduled jobs
+
+`scripts/scholar.cron` (schedule) and `scripts/cron_job.py` (jobs, scholar IDs) are copied root-owned outside `/app` by `cron/Dockerfile`, because cron runs them as root; jobs drop to `app_user`, take their environment from PID 1 and log to `docker logs`. Never write that environment to disk or logs.
+
 ## Testing
 
 ```bash
@@ -41,6 +45,8 @@ pytest tests/ -v
 python -m pytest tests/ -m "not integration and not credentials"
 # Production image + Gunicorn smoke check (requires Docker):
 python -m tests.smoke_web
+# Cron daemon runs the scheduled jobs in a built cron image:
+python -m tests.smoke_cron --image scholar-cron:smoke
 ```
 
 Add or update tests for code you change. Fix failures before finishing.
