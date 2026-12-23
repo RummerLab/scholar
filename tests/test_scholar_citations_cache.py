@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -93,7 +93,7 @@ def test_read_cache_accepts_timezone_aware_expiration(monkeypatch, tmp_path):
     doi = "10.1002/(sici)1099-0844"
     cache_path = sc._doi_metrics_cache_file(doi, "scholar")
     assert cache_path is not None
-    expires_at = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
+    expires_at = (datetime.now(UTC) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
     cache_path.write_text(json.dumps({"expires_at": expires_at, "doi": doi}), encoding="utf-8")
 
     cached, expired = sc._read_cache(doi, "scholar")
@@ -104,7 +104,7 @@ def test_read_cache_accepts_timezone_aware_expiration(monkeypatch, tmp_path):
 
 def test_cache_listing_helpers_skip_non_string_doi_fields(monkeypatch, tmp_path):
     monkeypatch.setattr(sc, "CACHE_DIR", str(tmp_path))
-    old_fetch = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    old_fetch = (datetime.now(UTC) - timedelta(days=2)).isoformat()
     (tmp_path / "scholar_bad-success.json").write_text(
         json.dumps({"doi": 123, "found": True, "fetched_at": old_fetch}),
         encoding="utf-8",

@@ -1,6 +1,6 @@
 import logging
 from pathlib import Path
-from typing import Optional, Protocol, Union
+from typing import Protocol
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -29,11 +29,11 @@ class UnavailableWorksheet:
 
 
 _UNAVAILABLE_WORKSHEET = UnavailableWorksheet()
-_WorksheetCache = Union[Worksheet, UnavailableWorksheet, None]
+_WorksheetCache = Worksheet | UnavailableWorksheet | None
 _worksheet: _WorksheetCache = None
 
 
-def _get_worksheet() -> Optional[Worksheet]:
+def _get_worksheet() -> Worksheet | None:
     """Return the first worksheet, or ``None`` if credentials/sheet are unavailable."""
     global _worksheet
     if isinstance(_worksheet, UnavailableWorksheet):

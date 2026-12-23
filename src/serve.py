@@ -243,7 +243,7 @@ def _doi_cache_headers(
     try:
         dt = datetime.fromisoformat(last_fetch.replace("Z", "+00:00"))
         last_modified = formatdate(dt.timestamp(), usegmt=True)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         last_modified = formatdate(None, usegmt=True)
     etag = hashlib.sha256(f"{doi}:{last_fetch}".encode()).hexdigest()
     failed = last_fetched_result in ("error", "blocked")

@@ -1,7 +1,7 @@
 """Synthetic website contract data; never read production data or credentials."""
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 SCHOLARS = (
@@ -146,7 +146,7 @@ def seed_api_data(root: Path) -> None:
     cache_dir = root / "doi_metrics"
     data_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for scholar_id, name, family in SCHOLARS:
         author = author_data(scholar_id, name, family)
         (data_dir / f"{scholar_id}.json").write_text(json.dumps(author), encoding="utf-8")
