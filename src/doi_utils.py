@@ -11,11 +11,11 @@ from urllib.parse import unquote
 # Only real tags, so that a literal "pH < 7" survives
 _TAG = re.compile(r"</?[a-zA-Z][^<>]*>")
 _ELLIPSIS = re.compile(r"(?:\u2026|\.\.\.)\s*$")
-_SUBTITLE_SEPARATOR = re.compile(r":|\?|\u2014|\s[-\u2013]\s")
+_SUBTITLE_SEPARATOR = re.compile(r":|\u2014|\s[-\u2013]\s")
 
 # Shorter titles are too generic to match on a prefix (in words and characters)
 _MIN_MAIN_TITLE_WORDS = 4
-_MIN_TRUNCATED_CHARS = 20
+_MIN_PARTIAL_CHARS = 20
 
 
 def normalize_doi(doi: str | None) -> str:
@@ -35,27 +35,27 @@ def normalize_doi(doi: str | None) -> str:
     return s.strip().lower()
 
 
-def _plain_title(title: str) -> str:
-    """Title with entities and tags removed, so that CO<sub>2</sub> reads CO2."""
+def plain_title(title: str) -> str:
+    """Title with entities, tags and extra spaces removed, so that CO<sub>2</sub> reads CO2."""
     while (unescaped := html.unescape(title)) != title:
         title = unescaped
-    return _TAG.sub("", title).strip()
+    return " ".join(_TAG.sub("", title).split())
 
 
 def title_key(title: str | None) -> str:
     """Letters and digits only, ignoring case, accents, markup, spacing and punctuation."""
-    decomposed = unicodedata.normalize("NFKD", _plain_title(title or ""))
+    decomposed = unicodedata.normalize("NFKD", plain_title(title or ""))
     return "".join(c for c in decomposed.casefold() if c.isalnum())
 
 
 def titles_match(first: str | None, second: str | None) -> bool:
     """
-    True if two titles name the same work: equal once normalised, or one is the other
-    cut short with an ellipsis, or without its subtitle.
+    True if two titles name the same work: equal once normalised, one cut short with an
+    ellipsis, or one without the other's subtitle.
 
     There is deliberately no similarity score, which would accept "Part 2" for "Part 1".
     """
-    titles = [_plain_title(t or "") for t in (first, second)]
+    titles = [plain_title(t or "") for t in (first, second)]
     keys = [title_key(t) for t in titles]
     if not all(keys):
         return False
@@ -63,13 +63,19 @@ def titles_match(first: str | None, second: str | None) -> bool:
         return True
 
     for short, long in (titles, titles[::-1]):
-        key = title_key(short)
         if _ELLIPSIS.search(short):
-            if len(key) >= _MIN_TRUNCATED_CHARS and title_key(long).startswith(key):
-                return True
-        elif len(short.split()) >= _MIN_MAIN_TITLE_WORDS and any(
-            title_key(long[: separator.start()]) == key
-            for separator in _SUBTITLE_SEPARATOR.finditer(long)
+            # A cut-off title is only ever a prefix, never a main title without its subtitle
+            key = title_key(short)
+            return len(key) >= _MIN_PARTIAL_CHARS and title_key(long).startswith(key)
+
+    for short, long in (titles, titles[::-1]):
+        key = title_key(short)
+        separator = _SUBTITLE_SEPARATOR.search(long)
+        if (
+            separator
+            and len(short.split()) >= _MIN_MAIN_TITLE_WORDS
+            and len(key) >= _MIN_PARTIAL_CHARS
+            and title_key(long[: separator.start()]) == key
         ):
             return True
     return False

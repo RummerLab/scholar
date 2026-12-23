@@ -24,6 +24,7 @@ from bs4 import BeautifulSoup
 from .doi_utils import normalize_doi
 from .logger import print_warn
 from .proxy_config import get_request_proxy_chain
+from .time_budget import TimeBudget, get_within, proxies_to_try, proxy_timeout
 
 # Altmetric details: 2-week TTL (bi-weekly updates)
 _CACHE_DIR = os.environ.get("CACHE_DIR", "cache")
@@ -66,7 +67,7 @@ def _get_with_proxy_retries(
     url: str,
     *,
     headers: dict[str, str],
-    timeout: int = 30,
+    budget: TimeBudget | None = None,
     allow_redirects: bool = True,
     force_refresh: bool = False,
 ) -> requests.Response:
@@ -76,16 +77,20 @@ def _get_with_proxy_retries(
     (403, 429 or 5xx). If every attempt is blocked or fails, return the last
     blocked response, or raise the last RequestException if there was none.
     force_refresh makes a cached session send a real request.
+    A budget shortens each attempt, skips proxies that have hung, and ends all attempts when
+    it runs out.
     """
     proxies_list = get_request_proxy_chain()
     blocked: requests.Response | None = None
     last_e: requests.RequestException | None = None
-    for proxies in proxies_list:
+    for proxies in proxies_to_try(budget, proxies_list):
         try:
-            resp = session.get(
+            resp = get_within(
+                budget,
+                session,
                 url,
                 headers=headers,
-                timeout=timeout,
+                timeout=proxy_timeout(budget),
                 allow_redirects=allow_redirects,
                 proxies=proxies,
                 force_refresh=force_refresh,
@@ -186,7 +191,7 @@ def _has_metrics(embed: AltmetricEmbedResponse) -> bool:
 
 
 def _fetch_altmetric_embed(
-    altmetric_id: str, force_refresh: bool = False
+    altmetric_id: str, force_refresh: bool = False, budget: TimeBudget | None = None
 ) -> AltmetricEmbedResponse | None:
     """
     Fetch Altmetric badge embed data for a given Altmetric ID. Cached 1 week.
@@ -204,7 +209,7 @@ def _fetch_altmetric_embed(
             _altmetric_embed_session,
             url,
             headers=headers,
-            timeout=30,
+            budget=budget,
             allow_redirects=False,
             force_refresh=force_refresh,
         )
@@ -274,7 +279,10 @@ def _parse_score_panel(soup: BeautifulSoup) -> dict:
 
 
 def _parse_details_page(
-    doi: str, resp: requests.Response, force_refresh: bool = False
+    doi: str,
+    resp: requests.Response,
+    force_refresh: bool = False,
+    budget: TimeBudget | None = None,
 ) -> ScrapedAltmetricDetails | None:
     """Parse a details page; None when it holds no publication metadata."""
     title: str | None = None
@@ -337,7 +345,7 @@ def _parse_details_page(
     panel = _parse_score_panel(soup)
     embed_failed = False
     if altmetric_id:
-        embed_data = _fetch_altmetric_embed(altmetric_id, force_refresh)
+        embed_data = _fetch_altmetric_embed(altmetric_id, force_refresh, budget)
         embed_failed = embed_data is None
         if embed_data:
             p = panel or {}
@@ -395,7 +403,7 @@ def _evict_from_http_cache(session: requests_cache.CachedSession, resp: requests
 
 
 def fetch_altmetric_details(
-    doi: str, force_refresh: bool = False
+    doi: str, force_refresh: bool = False, budget: TimeBudget | None = None
 ) -> ScrapedAltmetricDetails | None:
     """
     Fetch and parse Altmetric details for a DOI.
@@ -421,7 +429,7 @@ def fetch_altmetric_details(
             _altmetric_session,
             details_url,
             headers=headers,
-            timeout=30,
+            budget=budget,
             allow_redirects=True,
             force_refresh=force_refresh,
         )
@@ -433,7 +441,7 @@ def fetch_altmetric_details(
         raise AltmetricUnavailableError(f"HTTP {resp.status_code}")
 
     try:
-        details = _parse_details_page(doi, resp, force_refresh)
+        details = _parse_details_page(doi, resp, force_refresh, budget)
     except Exception as e:
         _evict_from_http_cache(_altmetric_session, resp)
         raise AltmetricUnavailableError(f"parse error: {e}") from e

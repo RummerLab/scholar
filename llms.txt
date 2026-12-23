@@ -18,6 +18,8 @@ Replace `{doi}` with a DOI such as `10.1111/nyas.70460`.
 
 The Altmetric and citation routes answer 401 when a publication is not found or has no Rummer, Bergseth or Wu among its authors. No credentials will change that.
 
+All three routes answer 503 with a `Retry-After` header (in seconds) when an upstream outage stops the lookup and nothing is cached. That says nothing about the publication, so try again later.
+
 ## News and media
 - [Media catalogue](https://rummerlab.com/api/media): news, interviews and press coverage as JSON; optional `?site=rummerlab|jodierummer|physioshark`, `limit`, `offset`
 - [Media page](https://rummerlab.com/media): the same coverage for people

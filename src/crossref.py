@@ -24,6 +24,7 @@ from .atomic_json import write_json_atomic
 from .doi_utils import normalize_doi, title_key, titles_match
 from .logger import print_warn
 from .path_safety import safe_path_under
+from .time_budget import TimeBudget, crossref_timeout, get_within
 
 logger = logging.getLogger(__name__)
 
@@ -71,10 +72,10 @@ CROSSREF_WORKS = f"{CROSSREF_BASE}/works"
 # Statuses that mean the DOI is not in Crossref; other failures may succeed on retry
 _NOT_FOUND_STATUSES = (404, 410)
 
-# Unversioned title cache files stored failed searches as misses (``None``), and
-# versions up to 2 stored DOIs without checking the title
+# Unversioned title cache files stored failed searches as misses (``None``), versions
+# up to 2 stored DOIs without checking the title, and version 3 checked it less strictly
 _TITLE_CACHE_VERSION_KEY = "_version"
-_TITLE_CACHE_VERSION = 3
+_TITLE_CACHE_VERSION = 4
 
 _logged_failures: set[str] = set()
 _crossref_title_cache: dict[str, Any] | None = None
@@ -106,9 +107,9 @@ def _load_title_cache() -> dict[str, Any]:
         cache = {}
     version = cache.get(_TITLE_CACHE_VERSION_KEY)
     if version != _TITLE_CACHE_VERSION:
-        # The title check only narrows matches, so version 2 misses still hold
+        # The title check only narrows matches, so misses from versions 2 and 3 still hold
         misses = {key: None for key, doi in cache.items() if doi is None}
-        cache = misses if version == 2 else {}
+        cache = misses if version in (2, 3) else {}
         cache[_TITLE_CACHE_VERSION_KEY] = _TITLE_CACHE_VERSION
     _crossref_title_cache = cache
     return _crossref_title_cache
@@ -332,7 +333,9 @@ def fetch_crossref_details(doi: str, force_refresh: bool = False) -> CrossrefRes
     return crossref_response_from_message(message)
 
 
-def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict | None:
+def get_crossref_works_response(
+    doi: str, force_refresh: bool = False, budget: TimeBudget | None = None
+) -> dict | None:
     """
     Fetch the raw Crossref works API response for a DOI.
     Returns the full JSON body (status, message-type, message), or None if Crossref
@@ -349,7 +352,14 @@ def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict |
             "Accept": "application/json",
         }
         # Not requests.get: src.cache_config patches it to serve cached responses.
-        resp = _crossref_session.get(url, headers=headers, timeout=30, force_refresh=force_refresh)
+        resp = get_within(
+            budget,
+            _crossref_session,
+            url,
+            headers=headers,
+            timeout=crossref_timeout(budget),
+            force_refresh=force_refresh,
+        )
         if not resp.ok:
             logger.warning(
                 "Crossref works API failed for DOI %s: HTTP %s %s",

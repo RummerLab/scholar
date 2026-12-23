@@ -122,3 +122,21 @@ def test_miss_is_cached_after_an_unreadable_cache_file(monkeypatch, contents):
 
     assert cr.search_doi_by_title(TITLE, AUTHOR) is None
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_looser_matches_are_searched_again_but_misses_hold(monkeypatch, version):
+    cache_file = cr._title_cache_file()
+    cache_file.parent.mkdir(parents=True)
+    old = {
+        "_version": version,
+        cr._cache_key(TITLE, AUTHOR): None,
+        cr._cache_key("Found", AUTHOR): "10.1000/old",
+    }
+    cache_file.write_text(json.dumps(old), encoding="utf-8")
+    calls = _crossref(monkeypatch, (200, _body()))
+
+    assert cr.search_doi_by_title(TITLE, AUTHOR) is None
+    assert not calls
+    assert cr.search_doi_by_title("Found", AUTHOR) is None
+    assert len(calls) == 1
