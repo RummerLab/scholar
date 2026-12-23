@@ -3,10 +3,12 @@
 import copy
 import json
 import os
+import signal
 import time
 from datetime import datetime, timedelta
 
 import pytest
+from scholarly import _navigator as scholarly_navigator
 
 import main
 from src import journal_impact_factor, scholar_fetcher
@@ -73,6 +75,7 @@ class Pipeline:
             "fresh_data_seconds": -1,
             "coauthor_delay_seconds": 0,
             "publication_delay_seconds": 0,
+            "scrape_timeout_seconds": 0,
         }
         self.fake.calls.clear()
         return main.run(SCHOLAR_ID, Config(scholar_id=SCHOLAR_ID, **(settings | overrides)))
@@ -427,3 +430,58 @@ def test_input_listing_is_not_mutated_by_a_failed_fill(pipeline):
     with pytest.raises(RuntimeError):
         scholar_fetcher.fill_publication(entry)
     assert entry == original
+
+
+def test_time_limit_stops_the_run_and_the_next_one_continues(pipeline):
+    assert pipeline.run() == 0
+    before = pipeline.path.read_text()
+
+    def alarm_at_b(key):
+        if key == "B":
+            signal.raise_signal(signal.SIGALRM)
+
+    pipeline.fake.on_fill = alarm_at_b
+    assert pipeline.run(scrape_timeout_seconds=1000) == 1
+    assert pipeline.path.read_text() == before
+    assert pipeline.checkpoint.exists()
+    assert pipeline.fake.calls == ["A", "B"]  # not retried, not treated as a failed fill
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+    pipeline.fake.on_fill = lambda key: None
+    assert pipeline.run(scrape_timeout_seconds=1000) == 0
+    assert "A" not in pipeline.fake.calls
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_time_limit_interrupts_scholarly_retrying_a_block_forever(pipeline, monkeypatch, caplog):
+    """The real Navigator loops without counting tries on 403 when there is no proxy."""
+
+    class Blocked:
+        status_code = 403
+        text = ""
+
+        def get(self, *args, **kwargs):
+            return self
+
+    navigator = scholarly_navigator.Navigator()
+    monkeypatch.setattr(navigator, "_session1", Blocked())
+    monkeypatch.setattr(navigator, "_session2", Blocked())
+    monkeypatch.setattr(navigator, "_new_session", lambda **kwargs: None)
+    monkeypatch.setattr(navigator.pm1, "has_proxy", lambda: False)
+    monkeypatch.setattr(navigator.pm2, "has_proxy", lambda: False)
+    monkeypatch.setattr(
+        pipeline.fake,
+        "search_author_id",
+        lambda scholar_id: navigator._get_page("/citations?user=x"),
+    )
+
+    assert pipeline.run(scrape_timeout_seconds=0.2) == 1
+    assert "Stopped after" in caplog.text
+    assert not pipeline.path.exists()
+
+
+def test_time_limit_is_read_from_the_environment(monkeypatch):
+    monkeypatch.delenv("SCRAPE_TIMEOUT_SECONDS", raising=False)
+    assert Config(scholar_id=SCHOLAR_ID).scrape_timeout_seconds == 4 * 60 * 60
+    monkeypatch.setenv("SCRAPE_TIMEOUT_SECONDS", "90")
+    assert Config(scholar_id=SCHOLAR_ID).scrape_timeout_seconds == 90

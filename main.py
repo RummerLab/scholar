@@ -23,6 +23,7 @@ from src.publication_merge import (
 )
 from src.scholar_fetcher import fetch_profile, fill_coauthor, fill_publication
 from src.standardise import standardise_authors
+from src.time_limit import TimeLimitExceeded, time_limit
 
 log = logging.getLogger(__name__)
 
@@ -144,19 +145,18 @@ def _collect(
     return records, failed
 
 
-def _scrape(config: Config, previous: dict) -> int:
-    """Fetch everything, then publish once. Returns the exit code."""
-    scholar_id, data_dir = config.scholar_id, config.scholar_data_dir
-    started_at = datetime.now().isoformat()
-    published_at = previous.get("last_fetched")
-    checkpoint = Checkpoint(checkpoint_path_by_id(scholar_id, data_dir), started_at, published_at)
+def _fetch(config: Config, previous: dict, checkpoint: Checkpoint) -> tuple[dict, int, int] | None:
+    """Fetch the profile and every record on it.
 
+    Returns the author and the numbers of failed publications and coauthors, or
+    ``None`` if nothing may be published.
+    """
     log.info("Fetching author profile (may encounter CAPTCHA in Docker)")
     try:
-        author = fetch_profile(scholar_id)
+        author = fetch_profile(config.scholar_id)
     except Exception as e:
         log.exception("Fetch failed: %s", e)
-        return 1
+        return None
 
     listing = unique_publications(author.get("publications"))
     previous_pubs = unique_publications(previous.get("publications"))
@@ -168,7 +168,7 @@ def _scrape(config: Config, previous: dict) -> int:
                 len(listing),
                 len(previous_pubs),
             )
-            return 1
+            return None
 
     def fill_pub(item: dict, prev: dict | None) -> dict:
         return _enrich_publication(fill_publication(item), author.get("name", ""), prev)
@@ -201,9 +201,36 @@ def _scrape(config: Config, previous: dict) -> int:
             config.coauthor_delay_seconds,
         )
 
-    _apply_impact_factors(publications, previous_pubs)
     author["publications"] = publications
     author["coauthors"] = coauthors
+    return author, failed_pubs, failed_coauthors
+
+
+def _scrape(config: Config, previous: dict) -> int:
+    """Fetch everything, then publish once. Returns the exit code."""
+    scholar_id, data_dir = config.scholar_id, config.scholar_data_dir
+    started_at = datetime.now().isoformat()
+    published_at = previous.get("last_fetched")
+    checkpoint = Checkpoint(checkpoint_path_by_id(scholar_id, data_dir), started_at, published_at)
+
+    try:
+        with time_limit(config.scrape_timeout_seconds):
+            fetched = _fetch(config, previous, checkpoint)
+            if fetched is not None:
+                # Also limited: the Sheets client has no timeout of its own.
+                stored_pubs = unique_publications(previous.get("publications"))
+                _apply_impact_factors(fetched[0]["publications"], stored_pubs)
+    except TimeLimitExceeded:
+        log.error(
+            "Stopped after %gs (SCRAPE_TIMEOUT_SECONDS); the next run continues from %s",
+            config.scrape_timeout_seconds,
+            checkpoint.path,
+        )
+        return 1
+    if fetched is None:
+        return 1
+    author, failed_pubs, failed_coauthors = fetched
+    publications, coauthors = author["publications"], author["coauthors"]
 
     largely_failed = failed_pubs * 2 > len(publications) or failed_coauthors * 2 > len(coauthors)
     log.info(
