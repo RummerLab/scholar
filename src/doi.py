@@ -76,9 +76,12 @@ def get_doi(url, author):
         return candidates[0]
     # A trailing number may or may not be part of the DOI, so only a registered one will do
     for doi in candidates:
-        if get_doi_resolved_link(doi):
+        status = _handle_status(doi)
+        if status:
             print_info(f"Found registered DOI in URL: {doi}")
             return doi
+        if status is None:  # The shorter DOI must not be taken on a failed check
+            break
 
     # Then try to get it from page content
     html = get_url_content(url)
@@ -138,9 +141,12 @@ def get_doi_from_title(pub_title, author):
     try:
         for number, result in enumerate(search(pub_title), start=1):
             print_warn(f"Getting DOI from Google Search result {result}")
-            doi = get_doi(result, author)
-            if doi and _doi_has_title(doi, result, pub_title):
-                return doi
+            try:
+                doi = get_doi(result, author)
+                if doi and _doi_has_title(doi, result, pub_title):
+                    return doi
+            except Exception as e:
+                print_warn(f"Skipping Google Search result {result}: {e}")
             if number >= GOOGLE_MAX_RESULTS:
                 break
     except Exception as e:
@@ -575,12 +581,12 @@ def are_urls_equal(url1, url2):
 
 # Words publishers add after a DOI, as a path segment or a file extension
 _PATH_ADDITIONS = re.compile(
-    r"(?:/(?:abstract|epdf|epub|full|fulltext|fulltext\.html|meta|pdf|references|summary"
-    r"|suppinfo|xml)|\.(?:abstract|full|pdf)|/)$",
+    r"(?:/(?:abstract|epdf|epub|full|fulltext|fulltext\.html|html|meta|pdf|references"
+    r"|summary|suppinfo|xml)|\.(?:abstract|full|pdf)|/)$",
     re.IGNORECASE,
 )
 # bioRxiv and medRxiv add a version; elsewhere "v1" can be part of the DOI
-_PREPRINT_VERSION = re.compile(r"^(10\.(?:1101|64898)/[\d.]+)v\d+$", re.IGNORECASE)
+_PREPRINT_VERSION = re.compile(r"^(10\.(?:1101|64898)/[\d.]+)v\d+(?:[./].*)?$", re.IGNORECASE)
 # OUP and other Silverchair sites put their article number (and a title) after the DOI
 _SILVERCHAIR_PATH = re.compile(r"/(?:advance-)?article(?:-abstract|-lookup|-pdf)?/doi/")
 _SILVERCHAIR_NUMBER = re.compile(r"^(10\.\d+/.+?)/\d{4,}(?:/.*)?$")
@@ -651,9 +657,9 @@ def correct_stored_doi(doi):
     doi = normalize_doi(doi)
     shorter = dict.fromkeys(_with_and_without_number(_strip_additions(doi)))
     shorter.pop(doi, None)
-    if not shorter or get_doi_resolved_link(doi):
+    if not shorter or _handle_status(doi) is not False:
         return doi
-    return next((other for other in shorter if get_doi_resolved_link(other)), doi)
+    return next((other for other in shorter if _handle_status(other)), doi)
 
 
 @lru_cache(maxsize=1000)
@@ -730,6 +736,17 @@ def get_doi_api(doi):
     except requests.RequestException as e:
         print_error(f"Request error for DOI {doi}: {e}")
         return None
+
+
+def _handle_status(doi):
+    """True if the DOI is registered, False if it is not, None if that is unknown."""
+    try:
+        _fetch_json(f"https://doi.org/api/handles/{doi}")
+    except requests.HTTPError as err:
+        return False if err.response.status_code == 404 else None
+    except requests.RequestException:
+        return None
+    return True
 
 
 def get_doi_resolved_link(doi):

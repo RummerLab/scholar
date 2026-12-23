@@ -176,6 +176,20 @@ def test_failing_google_search_returns_nothing(google, monkeypatch):
     assert doi.get_doi_from_title(TITLE, "Rummer") is None
 
 
+def test_one_bad_google_result_does_not_end_the_search(google, monkeypatch):
+    google["works"] = {"10.1000/second": _work("10.1000/second", TITLE)}
+    real = doi.get_doi
+
+    def get_doi(url, author):
+        if url == google["urls"][0]:
+            raise ValueError("bad page")
+        return real(url, author)
+
+    monkeypatch.setattr(doi, "get_doi", get_doi)
+
+    assert doi.get_doi_from_title(TITLE, "Rummer") == "10.1000/second"
+
+
 @pytest.fixture
 def lookups(monkeypatch):
     """Record the resolver's lookups; no handle or short DOI service is contacted."""
@@ -198,7 +212,7 @@ def lookups(monkeypatch):
     monkeypatch.setattr(resolver, "_get_doi_from_title_impl", by_title)
     monkeypatch.setattr(resolver, "get_doi_link", lambda d: f"https://doi.org/{d}")
     monkeypatch.setattr(resolver, "get_doi_resolved_link", resolved)
-    monkeypatch.setattr(doi, "get_doi_resolved_link", resolved)
+    monkeypatch.setattr(doi, "_handle_status", lambda d: d in state["registered"])
     monkeypatch.setattr(resolver, "get_doi_short", lambda d: None)
     return state
 

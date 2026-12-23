@@ -1,5 +1,7 @@
 """DOI extraction from URLs and page metadata."""
 
+from types import SimpleNamespace
+
 import pytest
 import requests
 
@@ -86,6 +88,21 @@ SICI = "10.1002/(sici)1097-0010(199601)70:1<1::aid-jsfa1>3.0.co;2-x"
             "https://www.biorxiv.org/content/10.1101/123456v1.abstract",
             "10.1101/123456",
         ),
+        ("https://www.biorxiv.org/content/10.1101/123456v1.full-text", "10.1101/123456"),
+        ("https://www.biorxiv.org/content/10.1101/123456v1.full.pdf+html", "10.1101/123456"),
+        (
+            "https://www.medrxiv.org/content/10.1101/123456v3.supplementary-material",
+            "10.1101/123456",
+        ),
+        # Emerald and De Gruyter
+        (
+            "https://www.emerald.com/insight/content/doi/10.1108/BFJ-01-2020-0001/full/html",
+            "10.1108/bfj-01-2020-0001",
+        ),
+        (
+            "https://www.degruyter.com/document/doi/10.1515/mammalia-2020-0001/html",
+            "10.1515/mammalia-2020-0001",
+        ),
         # Versions that are part of the DOI
         (
             "https://www.researchsquare.com/article/10.21203/rs.3.rs-12345/v1",
@@ -136,19 +153,26 @@ def test_extract_doi_from_url(url, expected):
 IOP = "10.1088/1748-9326/4/4/045101"
 
 
-@pytest.fixture
-def registry(monkeypatch):
-    """Handle API fake: registered DOIs, or None for an outage."""
-    state = {"registered": set(), "down": False}
+def _handle_api(monkeypatch, state):
+    """Fake the handle API: unknown DOIs are a 404, ``failing`` ones raise."""
 
-    def get_doi_api(value):
+    def fetch(url):
+        value = url.split("/api/handles/")[1]
         if state["down"]:
-            return None
+            raise requests.ConnectionError("down")
+        if failure := state["failing"].get(value):
+            raise failure
         if value not in state["registered"]:
-            return None
+            raise requests.HTTPError(response=SimpleNamespace(status_code=404))
         return {"values": [{"type": "URL", "data": {"value": "https://elsewhere.test/x"}}]}
 
-    monkeypatch.setattr(doi, "get_doi_api", get_doi_api)
+    monkeypatch.setattr(doi, "_fetch_json", fetch)
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    state = {"registered": set(), "down": False, "failing": {}}
+    _handle_api(monkeypatch, state)
     monkeypatch.setattr(doi, "get_url_content", lambda url: None)
     return state
 
@@ -172,6 +196,22 @@ def test_trailing_number_is_not_guessed_during_an_outage(registry):
     registry["down"] = True
 
     assert doi.get_doi("https://x.test/10.1000/abc/12345", "Rummer") is None
+
+
+UNAVAILABLE = [
+    requests.Timeout("slow"),
+    requests.HTTPError(response=SimpleNamespace(status_code=503)),
+]
+
+
+@pytest.mark.parametrize("failure", UNAVAILABLE)
+def test_shorter_doi_is_not_taken_when_the_longer_cannot_be_checked(registry, failure):
+    longer = "10.5061/dryad.abc/1"
+    registry["registered"] = {"10.5061/dryad.abc", longer}
+    registry["failing"] = {longer: failure}
+
+    assert doi.get_doi(f"https://x.test/{longer}", "Rummer") is None
+    assert doi.correct_stored_doi(longer) == longer
 
 
 @pytest.mark.parametrize(
