@@ -401,3 +401,13 @@ def test_blocked_site_is_still_recorded_when_403_is_a_challenge_page(network, no
 
     assert doi.get_url_content(ARTICLE) is None
     assert doi.sites_blocking_scrappers == ["publisher.test"]
+
+
+def test_captcha_cached_under_a_redirect_target_is_not_replayed(network, global_cache):
+    routes, _ = network
+    routes[ARTICLE] = [redirect(CHALLENGE)]
+    routes[CHALLENGE] = [page("gs_captcha_ccl"), page("article")]
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    requests.get(ARTICLE, headers=headers, timeout=5)
+
+    assert doi.get_url_content(ARTICLE) == "article"
