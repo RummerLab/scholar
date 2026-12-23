@@ -44,6 +44,11 @@ jobs:
           git fetch origin main:refs/remotes/origin/main
           sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
           git merge-base --is-ancestor "$sha" origin/main
+          version="$(git show "$sha:pyproject.toml" | sed -nE 's/^version = "([^"]+)"$/\1/p')"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::$TAG does not match version '$version' in pyproject.toml at $sha"
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
   checks:
