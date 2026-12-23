@@ -38,6 +38,13 @@ def test_titles_match(first, second):
     [
         (TITLE, OTHER),
         ("Coral reef fishes", MAIN),
+        ("Sharks in warm seas", "Sharks in warm seas: a review"),
+        ("Thermalthresholdsofjuveniles", "Thermalthresholdsofjuveniles: a review"),
+        (MAIN, f"{MAIN}? A reply"),
+        (f"{MAIN}: part one", f"{MAIN}: part one: a reply"),
+        (MAIN + " and beyond: notes", "Coral reef fishes in a warming ocean an\u2026 and more"),
+        (MAIN, f"{MAIN}: a glob\u2026"),
+        ("[...]", "[---]"),
         (MAIN, f"Correction: {MAIN}"),
         (f"{MAIN}: part 1", f"{MAIN}: part 2"),
         ("Sharks: a review", "Sharks: a reply"),

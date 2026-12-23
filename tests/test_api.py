@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 from urllib.parse import quote
 
 import pytest
@@ -302,23 +302,24 @@ def test_author_validation_through_metric_routes(client, monkeypatch, family):
         ),
     ],
 )
-def test_metric_errors_are_not_cached(client, monkeypatch, route, fetcher, result, status):
+@pytest.mark.parametrize("outcome", ["error", "not_found"])
+def test_metric_errors_are_not_cached(client, monkeypatch, route, fetcher, result, status, outcome):
     result = replace(
         result,
         error_reason="Upstream unavailable",
         last_fetch="2026-01-01T00:00:00Z",
         last_successful_fetch="2025-12-31T00:00:00Z",
-        last_fetched_result="error",
+        last_fetched_result=outcome,
     )
     fetch = Mock(return_value=result)
     monkeypatch.setattr(serve, fetcher, fetch)
     response = client.get(f"/{route}/10.1234/fail", headers={"If-None-Match": "*"})
-    assert response.status_code == status
+    assert response.status_code == (503 if outcome == "error" else status)
     assert response.json["reason"] == "Upstream unavailable"
     assert response.json["last_successful_fetch"] == result.last_successful_fetch
     assert response.headers["Cache-Control"] == "no-store"
     assert "ETag" not in response.headers
-    fetch.assert_called_once_with("10.1234/fail", force_refresh=False)
+    fetch.assert_called_once_with("10.1234/fail", force_refresh=False, budget=ANY)
 
 
 @pytest.mark.parametrize(
@@ -363,7 +364,7 @@ def test_refresh_requires_opt_in(
     fetch = Mock(return_value=result)
     monkeypatch.setattr(serve, fetcher, fetch)
     client.get(f"/{route}/10.1234/fresh{query}")
-    fetch.assert_called_once_with("10.1234/fresh", force_refresh=expected)
+    fetch.assert_called_once_with("10.1234/fresh", force_refresh=expected, budget=ANY)
 
 
 @pytest.mark.parametrize("citations", [0, None])

@@ -14,7 +14,7 @@ from .crossref import (
     is_recent_miss,
     work_title_matches,
 )
-from .doi_utils import _plain_title, normalize_doi, title_key
+from .doi_utils import normalize_doi, plain_title, title_key
 from .publication_merge import with_listing_fields
 
 # Stop asking after this many failures in a row, so an outage does not take hours
@@ -35,7 +35,7 @@ def _clean(value: Any) -> str:
     """Plain text on one line: Crossref sends entities, markup and line breaks."""
     if isinstance(value, list):
         value = value[0] if value else ""
-    return " ".join(_plain_title(_JATS_BLOCK.sub(" ", str(value or ""))).split())
+    return plain_title(_JATS_BLOCK.sub(" ", str(value or "")))
 
 
 def _split_citation(citation: str) -> tuple[str, str]:
