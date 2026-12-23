@@ -1,6 +1,7 @@
-"""Resolve aged dependencies and release only when the production graph changes."""
+"""Resolve aged dependencies, check the locks, and release production changes."""
 
 import argparse
+import importlib.metadata
 import json
 import os
 import re
@@ -20,6 +21,10 @@ DIRECT = re.compile(
     ([^\s;#]+)?
     """,
     re.VERBOSE,
+)
+LOCKS = (
+    ("requirements.lock", "requirements.txt"),
+    ("requirements-dev.lock", "requirements-dev.txt"),
 )
 LOWER = re.compile(r">=\s*([^,;\s]+)")
 UPPER = re.compile(r"<\s*([^,;\s]+)")
@@ -196,10 +201,7 @@ def update(root: Path) -> None:
     # A single cutoff applies to all packages selected in this run, including
     # build dependencies resolved by uv; production installs consume the locks.
     with tempfile.TemporaryDirectory(prefix="dependency-constraints-") as temp:
-        for name, source in (
-            ("requirements.lock", "requirements.txt"),
-            ("requirements-dev.lock", "requirements-dev.txt"),
-        ):
+        for name, source in LOCKS:
             constraints = Path(temp) / name
             constraints.write_text(
                 upgrade_constraints(
@@ -263,6 +265,129 @@ def update(root: Path) -> None:
     output(changed=changed, release=release)
 
 
+def read_requirements(path: Path) -> list:
+    """Parse a requirements file and everything it includes with ``-r``."""
+    # Imported here: ``update`` runs where only uv is installed.
+    from packaging.requirements import Requirement
+
+    requirements = []
+    for raw in path.read_text().splitlines():
+        line = re.sub(r"(^|\s)#.*", "", raw).strip()
+        if line.startswith(("-r ", "--requirement ")):
+            requirements += read_requirements(path.parent / line.split(None, 1)[1])
+        elif line:
+            requirements.append(Requirement(line))
+    return requirements
+
+
+def locked_versions(path: Path) -> dict[str, str]:
+    """Versions a lock installs on this interpreter and platform."""
+    from packaging.markers import Marker
+
+    return {
+        name: version
+        for name, version, marker in lock_graph(path.read_text())
+        if not marker or Marker(marker).evaluate()
+    }
+
+
+def direct_problems(root: Path) -> list[str]:
+    """Compare the requirement files with the locks, using only the files."""
+    problems = []
+    for lock, source in LOCKS:
+        pins = locked_versions(root / lock)
+        for requirement in read_requirements(root / source):
+            if requirement.marker and not requirement.marker.evaluate():
+                continue
+            version = pins.get(normalize_name(requirement.name))
+            if version is None:
+                problems.append(f"{lock}: {requirement} is missing")
+            elif not requirement.specifier.contains(version, prereleases=True):
+                problems.append(f"{lock}: {version} does not satisfy {requirement}")
+    # Tests run from the development lock, so it must match what ships.
+    development = locked_versions(root / "requirements-dev.lock")
+    for name, version in sorted(locked_versions(root / "requirements.lock").items()):
+        if development.get(name) != version:
+            problems.append(f"requirements-dev.lock: {name} differs from requirements.lock")
+    return problems
+
+
+def installed_distribution(name: str) -> tuple[str, list[str], list[str]] | None:
+    """Version, requirements and extras of an installed package."""
+    try:
+        found = importlib.metadata.distribution(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    return found.version, found.requires or [], found.metadata.get_all("Provides-Extra") or []
+
+
+def graph_problems(root: Path, installed=installed_distribution) -> list[str]:
+    """Walk installed metadata to find what the lock lines alone cannot show.
+
+    This catches an added extra whose packages were never locked, and packages
+    still locked after their requirement was removed. It needs the locked
+    versions to be installed, and never contacts a package index.
+    """
+    from packaging.requirements import Requirement
+
+    problems = []
+    for lock, source in LOCKS:
+        pins = locked_versions(root / lock)
+        queue = [
+            requirement
+            for requirement in read_requirements(root / source)
+            if not requirement.marker or requirement.marker.evaluate()
+        ]
+        seen = set()
+        while queue:
+            wanted = queue.pop()
+            name = normalize_name(wanted.name)
+            extras = frozenset(map(normalize_name, wanted.extras))
+            if (name, extras) in seen:
+                continue
+            seen.add((name, extras))
+            if name not in pins:
+                problems.append(f"{lock}: {wanted.name} is required but missing")
+                continue
+            distribution = installed(name)
+            if distribution is None or distribution[0] != pins[name]:
+                problems.append(
+                    f"{lock}: cannot check {name}=={pins[name]}; "
+                    "install requirements-dev.lock first"
+                )
+                continue
+            _, requires, provided = distribution
+            for extra in sorted(extras - set(map(normalize_name, provided))):
+                problems.append(f"{lock}: {name}=={pins[name]} has no extra named {extra}")
+            for requirement in map(Requirement, requires):
+                if requirement.marker and not any(
+                    requirement.marker.evaluate({"extra": extra}) for extra in {"", *extras}
+                ):
+                    continue
+                version = pins.get(normalize_name(requirement.name))
+                if version and not requirement.specifier.contains(version, prereleases=True):
+                    problems.append(
+                        f"{lock}: {name} needs {requirement.name}{requirement.specifier}, "
+                        f"but {version} is locked"
+                    )
+                queue.append(requirement)
+        for name in sorted(set(pins) - {name for name, _ in seen}):
+            problems.append(f"{lock}: {name} is locked but nothing requires it")
+    return problems
+
+
+def check(root: Path) -> None:
+    """Fail when a lock does not satisfy its requirements. No new releases are considered."""
+    problems = direct_problems(root) or graph_problems(root)
+    if problems:
+        raise SystemExit(
+            "\n".join(problems) + "\n\nThe lock files do not match requirements*.txt. Run "
+            "`python scripts/dependency_release.py update` with the pinned uv and commit "
+            "the lock files. A version released in the last three days cannot be locked yet."
+        )
+    print("Lock files satisfy requirements*.txt")
+
+
 def bump(root: Path) -> None:
     """Bump project metadata after tests; leave tag creation to the workflow."""
     path = root / "pyproject.toml"
@@ -278,12 +403,12 @@ def bump(root: Path) -> None:
 
 
 def main() -> None:
-    """Run from the repository root: update, or bump after validation."""
+    """Run from the repository root: update, check, or bump after validation."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("update", "bump"))
+    parser.add_argument("command", choices=("update", "check", "bump"))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    (update if args.command == "update" else bump)(root)
+    {"update": update, "check": check, "bump": bump}[args.command](root)
 
 
 if __name__ == "__main__":

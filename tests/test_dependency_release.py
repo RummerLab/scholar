@@ -1,7 +1,15 @@
 """Offline release-policy tests; never resolve packages or create releases."""
 
+from pathlib import Path
+
+import pytest
+
 from scripts.dependency_release import (
+    LOCKS,
+    check,
+    direct_problems,
     frontend_graph,
+    graph_problems,
     lock_graph,
     next_version,
     upgrade_constraints,
@@ -140,3 +148,77 @@ def test_runtime_transitive_update_releases(tmp_path, monkeypatch):
     monkeypatch.setattr(dependency_release, "run", fake_resolver)
     dependency_release.update(tmp_path)
     assert result.read_text() == "changed=true\nrelease=true\n"
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def repository_copy(tmp_path, name, old, new):
+    """Copy the dependency files, replacing one piece of text."""
+    for filename in ("requirements.txt", "requirements-dev.txt", *(lock for lock, _ in LOCKS)):
+        content = (ROOT / filename).read_text()
+        if filename == name:
+            assert old in content
+            content = content.replace(old, new)
+        (tmp_path / filename).write_text(content)
+    return tmp_path
+
+
+def test_current_locks_satisfy_the_requirements():
+    assert direct_problems(ROOT) == []
+
+
+def test_floor_above_the_locked_version_fails(tmp_path):
+    # The change Dependabot proposed in #169.
+    root = repository_copy(
+        tmp_path, "requirements.txt", "bibtexparser>=1.4,<2", "bibtexparser>=2.1.0,<3"
+    )
+    problems = direct_problems(root)
+    assert [problem.split(":")[0] for problem in problems] == [lock for lock, _ in LOCKS]
+    assert all("does not satisfy bibtexparser" in problem for problem in problems)
+    with pytest.raises(SystemExit, match="dependency_release.py update"):
+        check(root)
+
+
+def test_floor_the_lock_already_meets_passes(tmp_path):
+    root = repository_copy(tmp_path, "requirements.txt", "flask>=3.1.3", "flask>=3.0")
+    assert direct_problems(root) == []
+
+
+def test_package_missing_from_a_lock_fails(tmp_path):
+    root = repository_copy(tmp_path, "requirements.lock", "\nflask==", "\nnot-flask==")
+    assert any("requirements.lock: flask>=" in problem for problem in direct_problems(root))
+
+
+def write_graph(tmp_path, requirement, pins):
+    (tmp_path / "requirements.txt").write_text(f"{requirement}\n")
+    (tmp_path / "requirements-dev.txt").write_text("-r requirements.txt\n")
+    for lock, _ in LOCKS:
+        (tmp_path / lock).write_text("".join(f"{name}==1.0\n" for name in pins))
+
+
+DISTRIBUTIONS = {
+    "web": ("1.0", ["core>=1", 'proxy; extra == "socks"'], ["socks"]),
+    "core": ("1.0", [], []),
+    "proxy": ("1.0", [], []),
+}
+
+
+@pytest.mark.parametrize(
+    ("requirement", "pins", "expected"),
+    [
+        ("web", ["web", "core"], None),
+        ("web[socks]", ["web", "core", "proxy"], None),
+        ("web[socks]", ["web", "core"], "proxy is required but missing"),
+        ("web[other]", ["web", "core"], "no extra named other"),
+        ("core", ["web", "core"], "web is locked but nothing requires it"),
+    ],
+    ids=["current", "extra_locked", "extra_added", "unknown_extra", "package_removed"],
+)
+def test_graph_check(tmp_path, requirement, pins, expected):
+    write_graph(tmp_path, requirement, pins)
+    problems = graph_problems(tmp_path, DISTRIBUTIONS.get)
+    if expected is None:
+        assert problems == []
+    else:
+        assert any(expected in problem for problem in problems)
