@@ -72,10 +72,10 @@ CROSSREF_WORKS = f"{CROSSREF_BASE}/works"
 # Statuses that mean the DOI is not in Crossref; other failures may succeed on retry
 _NOT_FOUND_STATUSES = (404, 410)
 
-# Unversioned title cache files stored failed searches as misses (``None``), and
-# versions up to 2 stored DOIs without checking the title
+# Unversioned title cache files stored failed searches as misses (``None``), versions
+# up to 2 stored DOIs without checking the title, and version 3 checked it less strictly
 _TITLE_CACHE_VERSION_KEY = "_version"
-_TITLE_CACHE_VERSION = 3
+_TITLE_CACHE_VERSION = 4
 
 _logged_failures: set[str] = set()
 _crossref_title_cache: dict[str, Any] | None = None
@@ -107,9 +107,9 @@ def _load_title_cache() -> dict[str, Any]:
         cache = {}
     version = cache.get(_TITLE_CACHE_VERSION_KEY)
     if version != _TITLE_CACHE_VERSION:
-        # The title check only narrows matches, so version 2 misses still hold
+        # The title check only narrows matches, so misses from versions 2 and 3 still hold
         misses = {key: None for key, doi in cache.items() if doi is None}
-        cache = misses if version == 2 else {}
+        cache = misses if version in (2, 3) else {}
         cache[_TITLE_CACHE_VERSION_KEY] = _TITLE_CACHE_VERSION
     _crossref_title_cache = cache
     return _crossref_title_cache
