@@ -298,60 +298,41 @@ def list_cached_dois_with_warning(
     return dois
 
 
-def touch_scholar_cache(doi: str) -> bool:
-    """
-    Update fetched_at (and expires_at) in the scholar cache file to now.
-    Used when revalidation runs but Scholar is skipped (blocked) so that
-    last_fetch reflects "last run" rather than the previous fetch date.
-    Returns True if the cache file was updated, False if no file exists.
-    """
-    doi = normalize_doi(doi)
-    p = _doi_metrics_cache_file(doi, "scholar")
-    if p is None or not p.is_file():
-        return False
-    data = _read_cache_json_object(p)
-    if data is None:
-        return False
-    now = datetime.now()
-    ttl = CACHE_SECONDS_BLOCKED_OR_WARNING if data.get("warning") else CACHE_SECONDS
-    data["fetched_at"] = now.isoformat()
-    data["expires_at"] = (now + timedelta(seconds=ttl)).isoformat()
-    try:
-        with p.open("w", encoding="utf-8") as f:
-            json.dump(data, f)
-    except OSError:
-        return False
-    return True
-
-
 def list_cached_successful_dois_older_than(seconds: int) -> set[str]:
-    """Return DOIs that have successful scholar/altmetric cache (found=True, no warning) older than given seconds."""
+    """
+    Return DOIs whose successful Scholar cache (found=True, no warning) is older than given seconds.
+    Altmetric entries are not considered: they expire on their own schedule.
+    """
     dois: set[str] = set()
     if not os.path.isdir(CACHE_DIR):
         return dois
-    for prefix in ("scholar_", "altmetric_"):
-        for name in os.listdir(CACHE_DIR):
-            if not name.startswith(prefix) or not name.endswith(".json"):
-                continue
-            p = _listdir_cache_json_path(name)
-            if p is None:
-                continue
-            try:
-                data = _read_cache_json_object(p)
-                if data is None:
-                    continue
-                doi = _normalized_doi_from_cache_data(data)
-                if not data.get("found") or not doi or data.get("warning"):
-                    continue
-                fetched_dt = _parse_cache_datetime(data.get("fetched_at"))
-                if fetched_dt is None:
-                    continue
-                age_seconds = _now_for_comparison(fetched_dt).timestamp() - fetched_dt.timestamp()
-                if age_seconds >= seconds:
-                    dois.add(doi)
-            except (OSError, TypeError):
-                continue
+    for name in os.listdir(CACHE_DIR):
+        if not name.startswith("scholar_") or not name.endswith(".json"):
+            continue
+        p = _listdir_cache_json_path(name)
+        if p is None:
+            continue
+        data = _read_cache_json_object(p)
+        if data is None:
+            continue
+        doi = _normalized_doi_from_cache_data(data)
+        if not data.get("found") or not doi or data.get("warning"):
+            continue
+        fetched_dt = scholar_fetched_at(doi)
+        if fetched_dt is None:
+            continue
+        if _now_for_comparison(fetched_dt).timestamp() - fetched_dt.timestamp() >= seconds:
+            dois.add(doi)
     return dois
+
+
+def scholar_fetched_at(doi: str) -> datetime | None:
+    """When the Scholar entry for ``doi`` was last written, or None if there is none."""
+    p = _doi_metrics_cache_file(doi, "scholar")
+    if p is None or not p.is_file():
+        return None
+    data = _read_cache_json_object(p) or {}
+    return _parse_cache_datetime(_last_fetch_from_cache(data, doi, "scholar"))
 
 
 def _write_cache(

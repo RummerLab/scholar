@@ -219,8 +219,10 @@ Refreshes Crossref, Altmetric, and Google Scholar cache. Runs daily at 02:00 in 
 docker exec scholar_web python -u scripts/revalidate_doi_metrics.py
 ```
 
-- **Phase 1 (every run):** Refetches DOIs with no cache or with a blocked/warning cache (missing or previously failed), so they are retried on each daily run.
-- **Phase 2 (only after 7 days):** Revalidates DOIs that have successful cache older than a week.
+- **Phase 1 (every run):** Refetches DOIs with no Google Scholar cache or with a blocked/warning cache (missing or previously failed), so they are retried on each daily run. DOIs never tried go first, then those tried longest ago.
+- **Phase 2 (weekly):** Revalidates DOIs whose successful Google Scholar cache is older than a week (the age of the Altmetric cache does not count), oldest first. Each run takes at most a fifth of the successful entries (at least 10), so a backlog is spread over several days.
+
+A DOI skipped because Scholar is blocked is left as it was, including `last_fetch`. The script exits with status 1 only when no DOI it tried could be checked (each raised an error, or returned no data because a lookup failed); old data kept during a block or outage does not count as a failure.
 
 To **remove DOIs from the data and cache** so they no longer appear or get refetched, run `scripts/remove_dois_from_data_and_cache.py DOI [DOI ...]` (e.g. `docker exec scholar_web python scripts/remove_dois_from_data_and_cache.py 10.1093/conphys/coab030 10.14288/1.0071389`).
 
