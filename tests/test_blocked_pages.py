@@ -575,3 +575,25 @@ def test_crossref_family_names_are_not_split_again_by_later_runs(blocked):
         assert bib["author"] == (
             "Jodie L. Rummer and Ingrid E. Van Putten and Vera Te Velde and Reef Group"
         )
+
+
+def test_pages_google_allows_are_spread_over_runs(blocked):
+    """Publications without Scholar details are requested first, and listed order stays."""
+    blocked.fake.rows = [entry(key) for key in TITLES]
+    fill = blocked.fake.fill
+
+    def block_after_two(obj, sections=None):
+        if "author_pub_id" in obj:
+            blocked.fake.blocked = len(publication_requests(blocked)) >= 2
+        return fill(obj, sections)
+
+    blocked.fake.fill = block_after_two
+    requested, filled = [], []
+    for _run in range(2):
+        assert blocked.run() == 0
+        requested.append(publication_requests(blocked))
+        assert list(blocked.pubs()) == list(TITLES)
+        filled.append([key for key, record in blocked.pubs().items() if record["filled"]])
+
+    assert requested == [["A", "B", "C", "D", "E"], ["C", "D", "E", "A", "B"]]
+    assert filled == [["A", "B"], ["A", "B", "C", "D"]]

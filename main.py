@@ -133,19 +133,26 @@ def _collect(
     checkpoint: Checkpoint,
     delay: float,
 ) -> tuple[list[dict], int]:
-    """Return one record per listing entry, and how many could not be fetched.
+    """Return one record per listing entry, in listing order, and how many could not be fetched.
+
+    Entries without Scholar details are requested first, so that the pages Google allows
+    before blocking are not spent on the same ones every run.
 
     A failed entry keeps its stored record (or stays as listed) and is not
     checkpointed, so the next run tries it again. An entry whose page is blocked
     comes from ``blocked`` and is not checkpointed either. After repeated blocks no
     more pages are requested.
     """
-    records, failed, blocks = [], 0, 0
-    for number, (item, prev) in enumerate(zip(listing, previous), start=1):
+    entries = list(zip(listing, previous))
+    records: list[dict] = [{}] * len(entries)
+    failed, blocks = 0, 0
+    order = sorted(range(len(entries)), key=lambda i: bool((entries[i][1] or {}).get("filled")))
+    for number, index in enumerate(order, start=1):
+        item, prev = entries[index]
         key = item.get(id_key)
         done = checkpoint.get(section, key)
         if done is not None:
-            records.append(with_listing_fields(done, item))
+            records[index] = with_listing_fields(done, item)
             continue
         label = item.get("name") or (item.get("bib") or {}).get("title")
         is_blocked = blocks >= _BLOCKS_BEFORE_STOPPING
@@ -182,7 +189,7 @@ def _collect(
                 log.warning("Could not complete %s: %s", label, e)
                 record, complete = merge_stored(item, prev), False
             failed += not complete
-        records.append(record)
+        records[index] = record
         time.sleep(delay)
     return records, failed
 

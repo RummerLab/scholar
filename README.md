@@ -115,7 +115,7 @@ The Google step is rationed: at most 10 title searches per scholar per run, a ti
 
 ### When Google Scholar blocks publication pages
 
-Scholar may answer a publication page with a "Verifying" check. The scraper recognises it and does not retry or try to get past it; after 3 in a row it requests no more publication pages for that scholar's run. Coauthor profile pages are still requested, with the same limit of their own.
+Scholar may answer a publication page with a "Verifying" check. The scraper recognises it and does not retry or try to get past it; after 3 in a row it requests no more publication pages for that scholar's run. Publications without Scholar details are requested first, so later runs reach different ones. Coauthor profile pages are still requested, with the same limit of their own.
 
 Details then come from the profile listing and [Crossref](https://api.crossref.org/documentation):
 
