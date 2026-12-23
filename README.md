@@ -332,6 +332,8 @@ and `/humans.txt`.
 | `/google-citations/<doi>` | GET | Google Scholar citation count for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu |
 | `/crossref/<doi>` | GET | Crossref works API data for a DOI (cached 1 month). 404 if not found |
 
+The three DOI endpoints ignore `?refresh=1` and serve from cache as usual, unless the server sets `ALLOW_REFRESH=1`.
+
 ### Environment variables
 
 - `SCHOLAR_IMAGE_TAG` – Compose image tag for both services (default: `latest`; use a published version to pin/roll back)
@@ -340,6 +342,7 @@ and `/humans.txt`.
 - `SCHOLAR_DATA_DIR` – Path to scholar JSON files (default: `scholar_data`)
 - `CACHE_DIR` – HTTP cache directory (default: `cache`)
 - `CACHE_EXPIRE_SECONDS` – Cache expiry (default: 30 days)
+- `ALLOW_REFRESH` – Set to `1` to let `?refresh=1` bypass the cache on `/altmetric`, `/google-citations` and `/crossref` (default: off; local development only, as any caller could then force upstream fetches)
 - `FRESH_DATA_SECONDS` – Skip full fetch if data is newer (default: 23 hours)
 - `MAX_RETRIES`, `RETRY_BASE_DELAY` – Retry settings for Scholar/DOI APIs
 - `COAUTHOR_DELAY`, `PUBLICATION_DELAY` – Rate limiting (seconds)

@@ -272,6 +272,12 @@ def _validate_doi_for_api(doi: str) -> tuple[str | None, str | None]:
     return normalized, None
 
 
+def _force_refresh_requested() -> bool:
+    """True if the caller sent ?refresh=1 and the server opted in with ALLOW_REFRESH=1."""
+    # Off by default: on a public server this lets anyone bypass the cache and force upstream fetches.
+    return os.environ.get("ALLOW_REFRESH") == "1" and request.args.get("refresh") == "1"
+
+
 @app.route("/robots.txt", methods=["GET"])
 def robots_txt():
     """Serve robots.txt to avoid 404s from crawlers and reduce noisy log traffic."""
@@ -285,7 +291,7 @@ def get_altmetric(doi: str):
     Fetch Altmetric data for a DOI. Cached for 2 weeks.
     Returns full Altmetric data (score, title, authors, counts, etc.).
     Returns 401 if Crossref does not list Rummer, Bergseth, or Wu.
-    Query param ?refresh=1 (dev only) forces a fresh fetch.
+    Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
     """
     normalized_doi, err = _validate_doi_for_api(doi)
     if err:
@@ -293,7 +299,7 @@ def get_altmetric(doi: str):
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
     doi = normalized_doi
-    force_refresh = request.args.get("refresh") == "1"  # dev only
+    force_refresh = _force_refresh_requested()
     result = fetch_altmetric_score(doi, force_refresh=force_refresh)
     if not result.found:
         logger.warning(
@@ -334,7 +340,7 @@ def get_google_citations(doi: str):
     """
     Fetch Google Scholar citation count for a DOI. Cached for 2 weeks.
     Returns 401 if Crossref does not list Rummer, Bergseth, or Wu.
-    Query param ?refresh=1 (dev only) forces a fresh fetch.
+    Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
     """
     normalized_doi, err = _validate_doi_for_api(doi)
     if err:
@@ -342,7 +348,7 @@ def get_google_citations(doi: str):
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
     doi = normalized_doi
-    force_refresh = request.args.get("refresh") == "1"  # dev only
+    force_refresh = _force_refresh_requested()
     result = fetch_google_scholar_citations(doi, force_refresh=force_refresh)
     if not result.found:
         logger.warning(
@@ -388,7 +394,7 @@ def get_crossref(doi: str):
     """
     Fetch Crossref works API data for a DOI. Cached for 1 month.
     Returns the full Crossref API response (status, message-type, message).
-    Query param ?refresh=1 (dev only) forces a fresh fetch.
+    Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
     """
     normalized_doi, err = _validate_doi_for_api(doi)
     if err:
@@ -396,7 +402,7 @@ def get_crossref(doi: str):
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
     doi = normalized_doi
-    force_refresh = request.args.get("refresh") == "1"  # dev only
+    force_refresh = _force_refresh_requested()
     result = fetch_crossref_for_api(doi, force_refresh=force_refresh)
     if not result.found:
         logger.warning("Crossref API returning 404 for DOI %s: %s", doi, result.error_reason)
