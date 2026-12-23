@@ -3,7 +3,7 @@ gunicorn>=27.0.1
 scholarly>=1.7.11
 gspread>=6.2.1
 google-auth>=2.63.1
-# 2.2.x is the newest numpy line that supports Python 3.10 (Docker base).
+# 2.2.x is the newest numpy line that supports Python 3.10 (oldest supported).
 numpy>=2.2.6
 beautifulsoup4>=4.15.0
 requests[socks]>=2.34.2
