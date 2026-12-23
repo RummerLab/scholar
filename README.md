@@ -231,12 +231,16 @@ Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy 
 - `main.py` – Full Scholar scrape with DOI enrichment and idempotency (`last_fetched`)
 - `src/scholar_fetcher.py` – Author, coauthors, publications from scholarly (with retries)
 - `src/doi_resolver.py` – DOI lookup and resolution (with retries)
-- `src/output.py` – Load/save JSON, `schema_version`, `last_fetched`, resume indices
+- `src/output.py` – Load/save JSON, `schema_version`, `last_fetched`
+- `src/publication_merge.py` – Matching the Scholar listing to stored records
+- `src/checkpoint.py` – Progress of an unfinished scrape
+- `src/atomic_json.py` – Atomic writes for the shared JSON files
+- `src/time_limit.py` – Wall-clock limit for a scrape
 - `src/config.py` – Config loaded from `.env`
 - `src/retry.py` – Retry decorator with exponential backoff
 - `src/logging_config.py` – Structured logging (text or JSON)
 
-Output JSON includes `schema_version`, `last_fetched`, and `_last_successful_*_index` for resume support.
+Output JSON includes `schema_version` and `last_fetched`.
 
 ## Development
 
