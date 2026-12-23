@@ -666,7 +666,9 @@ def _keep_previous_altmetric(
     )
 
 
-def _altmetric_without_crossref(doi: str, cached: dict | None) -> AltmetricResult:
+def _altmetric_without_crossref(
+    doi: str, cached: dict | None, *, refetch: bool = False
+) -> AltmetricResult:
     """Keep previous Altmetric data when authors cannot be checked; never cache a rejection."""
     if not cached or not cached.get("found"):
         return AltmetricResult(
@@ -677,7 +679,7 @@ def _altmetric_without_crossref(doi: str, cached: dict | None) -> AltmetricResul
             last_fetched_result=FETCH_RESULT_ERROR,
             error_reason=_NO_CROSSREF_METADATA,
         )
-    return _keep_previous_altmetric(doi, cached, _CROSSREF_UNAVAILABLE_WARNING)
+    return _keep_previous_altmetric(doi, cached, _CROSSREF_UNAVAILABLE_WARNING, refetch=refetch)
 
 
 def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricResult:
@@ -725,7 +727,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
     try:
         crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh)
     except CrossrefUnavailableError:
-        return _altmetric_without_crossref(doi, cached)
+        return _altmetric_without_crossref(doi, cached, refetch=force_refresh)
     if not crossref or not _authors_contain_allowed(crossref.authors, crossref.author_families):
         if not crossref:
             reason = _NO_CROSSREF_METADATA

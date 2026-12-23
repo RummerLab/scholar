@@ -471,6 +471,24 @@ def test_retry_after_failed_forced_refresh_refetches_the_embed(monkeypatch, fail
     _assert_kept_then_refetched(monkeypatch)
 
 
+def test_forced_refresh_failing_at_crossref_also_refetches(monkeypatch):
+    _prime_http_cache(monkeypatch, REDIRECT, (200, TRACKED_PAGE))
+
+    def unavailable(*_a, **_k):
+        raise sc.CrossrefUnavailableError("down")
+
+    monkeypatch.setattr(sc, "get_crossref_metadata_cached", unavailable)
+    failed = sc.fetch_altmetric_score(DOI, force_refresh=True)
+    assert (failed.score, failed.details["title"]) == (5, "Old title")
+    assert failed.last_fetched_result == sc.FETCH_RESULT_ERROR
+    _expire()
+    _allowed_author(monkeypatch)
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert (result.score, result.details["title"]) == (9, "New title")
+
+
 def test_refetch_survives_further_failures(monkeypatch):
     _prime_http_cache(monkeypatch, (503, ""), (503, ""), REDIRECT, (200, TRACKED_PAGE))
     sc.fetch_altmetric_score(DOI, force_refresh=True)
