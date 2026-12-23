@@ -4,7 +4,7 @@ Agent-focused guidance for this repository ([AGENTS.md format](https://agents.md
 
 ## Project overview
 
-Google Scholar scraper and Flask API (`RummerLab/scholar`). Runtime deps: `requirements.txt`. Lint/test deps: `requirements-dev.txt` (includes runtime via `-r requirements.txt`). Docker base image: `python:3.10-slim-trixie` (see `base/Dockerfile`). Production Compose pulls web/cron from GHCR; `docker-compose.build.yml` adds local builds using `scholar-base:latest`. CI/release builds use `docker-bake.hcl` to share the base on native AMD64 and ARM64 runners.
+Google Scholar scraper and Flask API (`RummerLab/scholar`). Runtime deps: `requirements.txt`. Lint/test deps: `requirements-dev.txt` (includes runtime via `-r requirements.txt`). Docker base image: official Python slim on Debian trixie (`base/Dockerfile` pins the version). Production Compose pulls web/cron from GHCR; `docker-compose.build.yml` adds local builds using `scholar-base:latest`. CI/release builds use `docker-bake.hcl` to share the base on native AMD64 and ARM64 runners.
 
 ## Setup commands
 
@@ -45,7 +45,7 @@ python -m tests.smoke_web
 
 Add or update tests for code you change. Fix failures before finishing.
 
-API contracts use synthetic data for Rummer, Wu, and Bergseth in `tests/api_support.py`. Those contracts protect RummerLab and Nicholas-Wu-Lab website consumers of this API. When changing `/scholar/...`, `/altmetric/...`, `/google-citations/...`, or `/crossref/...` response shapes, update the fixtures and shared `assert_website_*` helpers in `tests/api_support.py` so unit tests and `smoke_web` stay aligned—do not thin fixtures below fields those sites read. Keep production smoke tests independent of secrets and upstream services (no live `api.rummerlab.com` checks in CI). CI checks Python 3.10 (Docker runtime) and 3.12, plus both container architectures through `images.yml`. Use the manual `Release` workflow against a stable `vMAJOR.MINOR.PATCH` tag to run the full checks before publishing GHCR images and a GitHub release; branch rules should require the `Release checks` status. Only tested releases advance the `latest` image tags used by Watchtower.
+API contracts use synthetic data for Rummer, Wu, and Bergseth in `tests/api_support.py`. Those contracts protect RummerLab and Nicholas-Wu-Lab website consumers of this API. When changing `/scholar/...`, `/altmetric/...`, `/google-citations/...`, or `/crossref/...` response shapes, update the fixtures and shared `assert_website_*` helpers in `tests/api_support.py` so unit tests and `smoke_web` stay aligned—do not thin fixtures below fields those sites read. Keep production smoke tests independent of secrets and upstream services (no live `api.rummerlab.com` checks in CI). CI checks Python 3.10 (oldest supported), 3.12 and 3.15 (Docker runtime; keep the `ci.yml` matrix in step with `base/Dockerfile`), plus both container architectures through `images.yml`. Use the manual `Release` workflow against a stable `vMAJOR.MINOR.PATCH` tag to run the full checks before publishing GHCR images and a GitHub release; branch rules should require the `Release checks` status. Only tested releases advance the `latest` image tags used by Watchtower.
 
 ## Code quality
 
