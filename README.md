@@ -110,6 +110,8 @@ HTTP responses are cached with [requests-cache](https://requests-cache.readthedo
 - Scrapling (browser-fetched HTML for DOI extraction)
 - Web page fetches for DOI extraction
 
+The `doi.org` redirect check used to verify DOIs bypasses this cache, so that CAPTCHA pages are neither stored nor replayed. CAPTCHA pages met while fetching web pages for DOI extraction are removed from the cache.
+
 Set `CACHE_DIR` to change the cache location; `CACHE_EXPIRE_SECONDS` (default: 30 days) to control expiry.
 
 Wait for containers to be ready (check status with `docker compose ps`). Then to manually run the script:

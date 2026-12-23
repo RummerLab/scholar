@@ -2,10 +2,11 @@ import io
 import re
 import time
 from functools import lru_cache
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import pdfplumber
 import requests
+import requests_cache
 from googlesearch import search
 
 from .logger import print_error, print_info, print_misc, print_warn
@@ -15,6 +16,29 @@ sites_blocking_scrappers = ["www.sciencedirect.com", "journals.biologists.com"]
 
 # Dic of domains and times last scraped
 last_scraped = {}
+
+# Kept short: the daily cron job reaches this
+CAPTCHA_MAX_ATTEMPTS = 4
+CAPTCHA_RETRY_DELAY_SECONDS = 10
+
+# Challenge page markup, and challenge page titles. A page that only loads reCAPTCHA
+# or embeds its widget is an ordinary page. The lookarounds skip "recaptcha-form".
+CAPTCHA_PAGE_PATTERN = re.compile(
+    r"gs_captcha_ccl|rc-doscaptcha-body|(?<![\w-])captcha-form(?![\w-])"
+    r"|<title[^>]*>[^<]*"
+    r"(?:are you a (?:robot|human)|robot check|captcha challenge|verify (?:that )?you are)",
+    re.IGNORECASE,
+)
+
+# Hosts that doi.org registers for articles served from another host
+HOST_ALIASES = {"linkinghub.elsevier.com": "www.sciencedirect.com"}
+
+# Query parameters that do not identify an article (utm_* is ignored too)
+TRACKING_PARAMS = frozenset(
+    "af casa_token casaa_token cookieset dgcid download fbclid fr gclid guestaccesskey "
+    "jsessionid login mobileui needaccess redirectedfrom ref rr rss sessionid sid src "
+    "token via".split()
+)
 
 
 def get_url_content(url):
@@ -136,6 +160,35 @@ def get_content_from_pdf(pdf_bytes, url):
         return None
 
 
+def _evict_from_http_cache(response):
+    """Remove a response, and any redirect hops leading to it, from the global cache."""
+    if not requests_cache.is_installed():
+        return
+    cache = requests_cache.get_cache()
+    hops = [*response.history, response]
+    keys = [key for hop in hops if (key := getattr(hop, "cache_key", None))]
+    cache.delete(*keys, requests=[hop.request for hop in hops])
+
+
+def _get_unless_captcha(url, **kwargs):
+    """
+    requests.get that returns None for a CAPTCHA page and keeps it out of the global
+    cache. A CAPTCHA cached by an earlier run is evicted and requested again.
+    """
+    resp = requests.get(url, **kwargs)
+    for _ in range(2):
+        is_html = "text/html" in resp.headers.get("Content-Type", "")
+        # Error statuses are not cached, and the caller tracks sites that answer 403
+        if not (resp.ok and is_html and has_captcha(resp.text)):
+            return resp
+        _evict_from_http_cache(resp)
+        if not getattr(resp, "from_cache", False):
+            break
+        resp = requests.get(url, **kwargs)
+    print_warn(f"Captcha page returned for {url}")
+    return None
+
+
 @lru_cache(maxsize=1000)
 def get_url_content_using_requests(url):
     """Fetch the HTML content using requests (cached via requests-cache)."""
@@ -149,7 +202,9 @@ def get_url_content_using_requests(url):
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     try:
-        resp = requests.get(url, headers=headers, timeout=30)
+        resp = _get_unless_captcha(url, headers=headers, timeout=30)
+        if resp is None:
+            return None
         resp.raise_for_status()
         content_type = resp.headers.get("Content-Type", "")
 
@@ -258,7 +313,9 @@ def get_url_content_using_scrapling(url):
         if url.lower().endswith(".pdf"):
             print_misc(f"Browser: Extracting text from PDF {url}")
             try:
-                resp = requests.get(url, timeout=60)
+                resp = _get_unless_captcha(url, timeout=60)
+                if resp is None:
+                    return None
                 resp.raise_for_status()
                 if resp.content:
                     return get_content_from_pdf(resp.content, url)
@@ -266,10 +323,11 @@ def get_url_content_using_scrapling(url):
                 print_error(f"Error downloading PDF: {e}")
                 return None
 
-        html = _fetch_html_with_stealthy_fetcher(url)
-        if html:
-            return html
-        return _fetch_html_with_fetcher_session(url)
+        for fetch in (_fetch_html_with_stealthy_fetcher, _fetch_html_with_fetcher_session):
+            html = fetch(url)
+            if html and not has_captcha(html):
+                return html
+        return None
     except Exception as e:
         print_misc(f"[ERROR] An error occurred in get_url_content_using_scrapling: {e}")
         return None
@@ -288,13 +346,13 @@ def extract_doi_metadata(html):
 
     # Check HTML meta tags for DOIs
     pattern = r"<meta name=\".*\" content=\"(?:doi:)?(10\.\d{4,9}/[-._()/:a-zA-Z0-9]+)\""
-    matches = list(set(re.findall(pattern, html, re.IGNORECASE)))
+    matches = list(dict.fromkeys(re.findall(pattern, html, re.IGNORECASE)))
     if matches:
         return matches
 
     # Check HTML for DOIs a tag with class doi e.g., a.doi on https://www.sciencedirect.com/science/article/abs/pii/S1095643313002031
     pattern = r'<a[^>]*class="[^"]*doi[^"]*"[^>]*href="https://doi.org/([^"]+)"'
-    matches = list(set(re.findall(pattern, html, re.IGNORECASE)))
+    matches = list(dict.fromkeys(re.findall(pattern, html, re.IGNORECASE)))
     if matches:
         return matches
 
@@ -304,17 +362,21 @@ def extract_doi_metadata(html):
 def parse_dois(html, url, author):
     # Check rest of HTML for DOIs, note that some of these will be references to other papers and not the current paper
     pattern = r"(?:https://doi.org/[^\/])?(10.\d{4,9}/[-._()/:a-zA-Z0-9]+)"
-    matches = list(set(re.findall(pattern, html, re.IGNORECASE)))
+    # In page order, without any trailing /full
+    found = re.findall(pattern, html, re.IGNORECASE)
+    matches = list(dict.fromkeys(match.split("/full")[0] for match in found))
     if matches:
         print_warn(f"MIGHT BE WRONG DOI: {matches}")
         # Check to see if DOI is valid and has author name in the html
+        slug = urlparse(url).path.rstrip("/").split("/")[-1]
         for doi in matches:
-            # If DOI ends with /full, remove it
-            doi = doi.split("/full")[0]
-            slug = url.split("/")[-1]
-            if slug in doi:
+            if slug and slug in doi:
+                # A short slug also appears in references, so only stop here if the
+                # DOI really points at this page; otherwise keep looking.
                 print_warn(f"DOI CONTAINS SLUG: {doi}")
-                return [doi]
+                if check_doi_via_api(doi, url):
+                    return [doi]
+                continue
             # Remove matches that are too long to be DOIs
             if len(doi) > 60:
                 print_warn(f"DOI TOO LONG ({len(doi)} characters): {doi}")
@@ -331,8 +393,11 @@ def parse_dois(html, url, author):
             # Check html contains author name
             link = get_doi_link(doi)
             print_misc(link)
-            html = get_url_content(link)
-            if author not in html:
+            doi_html = get_url_content(link) if link else None
+            if not doi_html:
+                print_warn(f"Failed to verify DOI: Could not fetch {link}")
+                continue
+            if author not in doi_html:
                 print_warn(f"Failed to verify DOI: Author not found in HTML of {link}")
                 continue
             return [doi]
@@ -356,36 +421,72 @@ def normalise_url(url):
     return normalized_url
 
 
+def _canonical_path_parts(parts):
+    """Treat article-abstract and article-lookup path segments as article."""
+    return ["article" if p in ("article-abstract", "article-lookup") else p for p in parts]
+
+
+def _matches_doi_lookup(lookup, other):
+    """
+    Match <journal>/article-lookup/doi/<prefix>/.../<id> against
+    <journal>/article(-abstract)/.../<id>/..., which share no other path shape.
+    """
+    if "article-lookup" not in lookup:
+        return False
+    i = lookup.index("article-lookup")
+    doi_parts = lookup[i + 2 :]
+    if i == 0 or lookup[i + 1 : i + 2] != ["doi"] or len(doi_parts) < 2:
+        return False
+    return (
+        other[:i] == lookup[:i]
+        and other[i : i + 1] in (["article"], ["article-abstract"])
+        and doi_parts[-1] in other[i + 1 :]
+    )
+
+
+def _identifying_params(url):
+    """Query parameters that may identify an article, keyed by name."""
+    params: dict[str, set[str]] = {}
+    for key, value in parse_qsl(urlparse(url).query, keep_blank_values=True):
+        name = key.lower()
+        # ScienceDirect's "?via%3Dihub" decodes to a bare "via=ihub"
+        if name.split("=")[0] in TRACKING_PARAMS or name.startswith("utm_"):
+            continue
+        if not value:  # A bare "?123" is itself the identifier
+            name, value = "", key
+        params.setdefault(name, set()).add(value)
+    return params
+
+
+def _queries_conflict(url1, url2):
+    """True if a parameter carried by both URLs identifies different things."""
+    params1, params2 = _identifying_params(url1), _identifying_params(url2)
+    return any(params1[name] != params2[name] for name in params1.keys() & params2.keys())
+
+
 def are_urls_equal(url1, url2):
+    """Return True if two URLs appear to point at the same article."""
+    if _queries_conflict(url1, url2):
+        return False
     if normalise_url(url1) == normalise_url(url2):
         return True
 
-    # Extract hostnames and paths
     parsed_url1 = urlparse(url1)
     parsed_url2 = urlparse(url2)
+    host1 = HOST_ALIASES.get(parsed_url1.hostname, parsed_url1.hostname)
+    host2 = HOST_ALIASES.get(parsed_url2.hostname, parsed_url2.hostname)
+    if not host1 or host1 != host2:
+        return False
 
-    # Check if hostnames are the same
-    if parsed_url1.hostname == parsed_url2.hostname:
-        # Compare the last two parts of the path
-        last_two_parts1 = "/".join(parsed_url1.path.strip("/").split("/")[-2:])
-        last_two_parts2 = "/".join(parsed_url2.path.strip("/").split("/")[-2:])
-        if last_two_parts1 == last_two_parts2:
-            return True
-        replacements = {
-            "/article-abstract": "/article",
-            "/article-lookup": "/article",
-        }
-        first_two_parts1 = "/".join(parsed_url1.path.strip("/").split("/")[:2])
-        first_two_parts2 = "/".join(parsed_url2.path.strip("/").split("/")[:2])
-        for old, new in replacements.items():
-            first_two_parts1 = first_two_parts1.replace(old, new)
-            first_two_parts2 = first_two_parts2.replace(old, new)
-        if first_two_parts1 == first_two_parts2:
-            print_warn(f"Possible URL Match: {url1} {url2}")
-            return True
+    parts1 = [p for p in parsed_url1.path.split("/") if p]
+    parts2 = [p for p in parsed_url2.path.split("/") if p]
+    if not parts1 or not parts2:
+        return False
+    if len(parts1) > 1 and parts1[-2:] == parts2[-2:]:
         return True
-
-    return False
+    if _canonical_path_parts(parts1) == _canonical_path_parts(parts2):
+        return True
+    return _matches_doi_lookup(parts1, parts2) or _matches_doi_lookup(parts2, parts1)
 
 
 def extract_doi_from_url(url):
@@ -411,7 +512,8 @@ def extract_doi_from_url(url):
 
 
 @lru_cache(maxsize=1000)
-def check_doi_via_redirect(doi, expected_url, expected_html, author, attempts=1):
+def check_doi_via_redirect(doi, expected_url, expected_html, author):
+    """Check that the DOI redirects to the expected URL or to a page naming the author."""
     if not doi:
         return False
 
@@ -424,23 +526,24 @@ def check_doi_via_redirect(doi, expected_url, expected_html, author, attempts=1)
     short_url = f"https://doi.org/{doi}"
     headers = {"User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)"}
     try:
-        resp = requests.get(short_url, headers=headers, timeout=100, allow_redirects=True)
-        resp.raise_for_status()
-        follow_url = resp.url
-        page_html = resp.text
-        if has_captcha(page_html):
-            print_warn(f"Captcha encountered on {doi} attempt {attempts}")
-            if attempts > 3:
+        for attempt in range(1, CAPTCHA_MAX_ATTEMPTS + 1):
+            # Not requests.get: src.cache_config patches it, which would store CAPTCHA
+            # pages (including on redirect hops) and replay them to every retry.
+            with requests_cache.OriginalSession() as session:
+                resp = session.get(short_url, headers=headers, timeout=100)
+            resp.raise_for_status()
+            page_html = resp.text
+            if not has_captcha(page_html):
+                break
+            print_warn(f"Captcha encountered on {doi} attempt {attempt}")
+            if attempt == CAPTCHA_MAX_ATTEMPTS:
                 print_misc(f"Failed to verify DOI {doi} against {expected_url}. Returning False.")
                 return False
-            sleep = 60 * 60 * attempts
-            print_misc(f"Sleeping for {sleep} hour")
-            print_error("TODO: USE TOR TO BYPASS CAPTCHA???")
-            time.sleep(sleep)
-            return check_doi_via_redirect(doi, expected_url, expected_html, author, attempts + 1)
-        if are_urls_equal(
-            follow_url, expected_url
-        ):  # Check if the URL redirects to the expected URL
+            delay = CAPTCHA_RETRY_DELAY_SECONDS * attempt
+            print_misc(f"Sleeping for {delay} seconds")
+            time.sleep(delay)
+
+        if are_urls_equal(resp.url, expected_url):  # Redirected to the expected URL
             return True
 
         if author in page_html:
@@ -454,8 +557,7 @@ def check_doi_via_redirect(doi, expected_url, expected_html, author, attempts=1)
 
 
 def has_captcha(html):
-    captcha_signals = ["gs_captcha_ccl", "recaptcha", "captcha-form", "rc-doscaptcha-body"]
-    return any(signal in html for signal in captcha_signals)
+    return bool(CAPTCHA_PAGE_PATTERN.search(html))
 
 
 @lru_cache(maxsize=1000)
@@ -500,13 +602,9 @@ def get_doi_resolved_link(doi):
 
 # Verify the DOI against the URL
 def check_doi_via_api(doi, expected_url):
-    """Verify DOI points to expected URL using CrossRef API."""
+    """Verify DOI points to expected URL using the doi.org handle API."""
     try:
-        api_data = get_doi_api(doi)
-        if not api_data:
-            return False
-
-        resolved_url = api_data.get("URL")
+        resolved_url = get_doi_resolved_link(doi)
         if not resolved_url:
             return False
 
