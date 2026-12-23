@@ -767,14 +767,13 @@ def _scholar_without_crossref(doi: str, cached: dict | None) -> ScholarCitations
             last_fetched_result=FETCH_RESULT_ERROR,
             error_reason=_NO_CROSSREF_METADATA,
         )
-    warning = cached.get("warning") or _CROSSREF_UNAVAILABLE_WARNING
     _write_cache(
         doi,
         "scholar",
         {
             "found": True,
             "citations": cached.get("citations"),
-            "warning": warning,
+            "warning": _CROSSREF_UNAVAILABLE_WARNING,
             "last_fetched_result": FETCH_RESULT_ERROR,
         },
         cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
@@ -787,7 +786,7 @@ def _scholar_without_crossref(doi: str, cached: dict | None) -> ScholarCitations
         last_fetch=now_iso,
         last_successful_fetch=cached.get("last_successful_fetch"),
         last_fetched_result=FETCH_RESULT_ERROR,
-        warning=warning,
+        warning=_CROSSREF_UNAVAILABLE_WARNING,
     )
 
 
@@ -896,7 +895,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
                     {
                         "found": True,
                         "citations": cached.get("citations"),
-                        "warning": cached.get("warning") or warning,
+                        "warning": warning,
                         "last_fetched_result": FETCH_RESULT_BLOCKED,
                     },
                     cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
@@ -909,7 +908,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
                     last_fetch=now_iso,
                     last_successful_fetch=cached.get("last_successful_fetch"),
                     last_fetched_result=FETCH_RESULT_BLOCKED,
-                    warning=cached.get("warning") or warning,
+                    warning=warning,
                 )
             _write_cache(
                 doi,

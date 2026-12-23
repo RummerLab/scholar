@@ -234,3 +234,28 @@ def test_revalidation_sequence_during_outage_keeps_every_entry(monkeypatch):
     assert sc.fetch_google_scholar_citations(DOI, force_refresh=True).citations == 7
     assert _entry("crossref")["data"] == RAW
     assert _entry("scholar")["citations"] == 7
+
+
+def test_scholar_block_is_reported_over_an_older_crossref_warning(monkeypatch):
+    """revalidate_doi_metrics.py matches this text to stop calling a blocked Scholar."""
+    _seed_crossref()
+    _seed("scholar", {"found": True, "citations": 7, "warning": "Crossref request failed"})
+    monkeypatch.setattr(sc, "get_crossref_works_response", lambda *_a, **_k: RAW)
+    monkeypatch.setattr(sc, "_scholar_search_with_proxy_retries", lambda *_a: None)
+
+    result = sc.fetch_google_scholar_citations(DOI, force_refresh=True)
+
+    assert result.citations == 7
+    assert "blocked requests on all proxies" in result.warning
+    assert "blocked requests on all proxies" in _entry("scholar")["warning"]
+
+
+def test_crossref_outage_does_not_report_an_older_scholar_block(monkeypatch):
+    blocked = "Google Scholar blocked requests on all proxies (CAPTCHA/IP block)"
+    _seed("scholar", {"found": True, "citations": 7, "warning": blocked})
+    _outage(monkeypatch)
+
+    result = sc.fetch_google_scholar_citations(DOI, force_refresh=True)
+
+    assert result.citations == 7
+    assert "blocked" not in result.warning
