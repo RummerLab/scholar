@@ -24,7 +24,7 @@ from .atomic_json import write_json_atomic
 from .doi_utils import normalize_doi, title_key, titles_match
 from .logger import print_warn
 from .path_safety import safe_path_under
-from .time_budget import TimeBudget, get_within
+from .time_budget import TimeBudget, crossref_timeout, get_within
 
 logger = logging.getLogger(__name__)
 
@@ -357,7 +357,7 @@ def get_crossref_works_response(
             _crossref_session,
             url,
             headers=headers,
-            timeout=30,
+            timeout=crossref_timeout(budget),
             force_refresh=force_refresh,
         )
         if not resp.ok:

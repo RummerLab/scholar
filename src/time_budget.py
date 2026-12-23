@@ -8,17 +8,20 @@ requests as they are.
 """
 
 import threading
+from collections.abc import Iterator
 from time import monotonic
 from typing import Any
 
 import requests
 
-# Short enough that hung Tor attempts still leave time for the SOCKS5 proxies
-BUDGETED_PROXY_TIMEOUT = 10
+# Per-request limits within a budget, short enough that a hung Crossref and a hung Tor still
+# leave time for a SOCKS5 proxy
+BUDGETED_CROSSREF_TIMEOUT = 8
+BUDGETED_PROXY_TIMEOUT = 5
 
 
 class BudgetExceeded(requests.Timeout):
-    """The request ran out of time; no further upstream requests can be made."""
+    """The budget did not allow the lookup to finish, so it says nothing about the answer."""
 
 
 def _wait(done: threading.Event, seconds: float) -> bool:
@@ -30,6 +33,8 @@ class TimeBudget:
 
     def __init__(self, seconds: float):
         self._deadline = monotonic() + seconds
+        # Proxies that timed out, which are not worth waiting for again in this request
+        self.hung: list[dict[str, str] | None] = []
 
     def remaining(self) -> float:
         return self._deadline - monotonic()
@@ -58,6 +63,9 @@ class TimeBudget:
         finished = _wait(done, limit)
         if finished and "response" in outcome:
             return outcome["response"]
+        timed_out = not finished or isinstance(outcome.get("error"), requests.Timeout)
+        if timed_out and "proxies" in kwargs:
+            self.hung.append(kwargs["proxies"])
         if self.remaining() <= 0:
             raise BudgetExceeded(f"ran out of time on {url}") from outcome.get("error")
         if finished:
@@ -72,6 +80,20 @@ def get_within(budget: TimeBudget | None, session: Any, url: str, **kwargs: Any)
     return budget.get(session, url, **kwargs)
 
 
+def proxies_to_try(
+    budget: TimeBudget | None, chain: list[dict[str, str] | None]
+) -> Iterator[dict[str, str] | None]:
+    """The chain in order, leaving out proxies that have already hung within the budget."""
+    for proxies in chain:
+        if budget is None or proxies not in budget.hung:
+            yield proxies
+
+
 def proxy_timeout(budget: TimeBudget | None) -> float:
     """Timeout for one attempt through one proxy."""
     return 30 if budget is None else BUDGETED_PROXY_TIMEOUT
+
+
+def crossref_timeout(budget: TimeBudget | None) -> float:
+    """Timeout for one Crossref request."""
+    return 30 if budget is None else BUDGETED_CROSSREF_TIMEOUT

@@ -24,7 +24,7 @@ from bs4 import BeautifulSoup
 from .doi_utils import normalize_doi
 from .logger import print_warn
 from .proxy_config import get_request_proxy_chain
-from .time_budget import TimeBudget, get_within, proxy_timeout
+from .time_budget import TimeBudget, get_within, proxies_to_try, proxy_timeout
 
 # Altmetric details: 2-week TTL (bi-weekly updates)
 _CACHE_DIR = os.environ.get("CACHE_DIR", "cache")
@@ -77,12 +77,13 @@ def _get_with_proxy_retries(
     (403, 429 or 5xx). If every attempt is blocked or fails, return the last
     blocked response, or raise the last RequestException if there was none.
     force_refresh makes a cached session send a real request.
-    A budget shortens each attempt, and ends them all when it runs out.
+    A budget shortens each attempt, skips proxies that have hung, and ends all attempts when
+    it runs out.
     """
     proxies_list = get_request_proxy_chain()
     blocked: requests.Response | None = None
     last_e: requests.RequestException | None = None
-    for proxies in proxies_list:
+    for proxies in proxies_to_try(budget, proxies_list):
         try:
             resp = get_within(
                 budget,

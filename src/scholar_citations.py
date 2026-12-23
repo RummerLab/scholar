@@ -31,7 +31,13 @@ from .crossref import (
 from .doi_utils import normalize_doi, plain_title, title_key, titles_match
 from .path_safety import safe_path_under
 from .proxy_config import get_request_proxy_chain, get_request_proxy_chain_summary
-from .time_budget import BudgetExceeded, TimeBudget, get_within, proxy_timeout
+from .time_budget import (
+    BudgetExceeded,
+    TimeBudget,
+    get_within,
+    proxies_to_try,
+    proxy_timeout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -497,7 +503,8 @@ def _scholar_search_with_proxy_retries(
     """
     Try Google Scholar search: Tor proxy first (up to 3 attempts, same proxy),
     then each SOCKS5 proxy in turn. Returns first successful result or None.
-    Raises BudgetExceeded when time runs out, which is not evidence of a block.
+    Raises BudgetExceeded when time runs out, or when nothing succeeded and a budget's time
+    limit cut a proxy off: neither is evidence of a block.
     """
     proxies_list = get_request_proxy_chain()
     chain_summary = get_request_proxy_chain_summary()
@@ -508,7 +515,7 @@ def _scholar_search_with_proxy_retries(
 
     last_e: requests.RequestException | None = None
     got_http_response = False  # True if any attempt got HTTP (even blocked/non-200)
-    for proxies in proxies_list:
+    for proxies in proxies_to_try(budget, proxies_list):
         try:
             result = _scholar_search(query, headers, proxies, title, budget)
             got_http_response = True
@@ -520,6 +527,8 @@ def _scholar_search_with_proxy_retries(
             last_e = e
             logger.debug("Scholar search failed with proxy: %s", e)
             continue
+    if budget is not None and budget.hung:
+        raise BudgetExceeded(f"Scholar proxies timed out for query {query[:60]}")
     if last_e is not None and not got_http_response:
         logger.warning(
             "Scholar unreachable for query %.60s: all %d attempts failed with connection error (e.g. %s). Check TOR_PROXY reachability and SOCKS5_PROXIES.",

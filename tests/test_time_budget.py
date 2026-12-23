@@ -98,20 +98,101 @@ def test_hung_upstreams_stay_within_the_budget(monkeypatch, clock, route, crossr
     assert all(timeout <= 30 for timeout in attempts)
 
 
-def test_hung_tor_leaves_time_for_socks5(monkeypatch, clock):
-    used = []
+def _record(clock, used, hung=lambda _proxies: True, page=""):
+    """A ``get`` that notes each proxy, hanging on those ``hung`` picks and else answering."""
 
     def get(url, *, timeout, proxies, **_kwargs):
         used.append(proxies)
-        clock.now += timeout
-        raise requests.Timeout("hung")
+        if hung(proxies):
+            clock.now += timeout
+            raise requests.Timeout("hung")
+        clock.now += 1
+        return SimpleNamespace(ok=True, status_code=200, url=url, text=page)
 
+    return get
+
+
+def test_budget_leaves_room_before_the_website_gives_up():
+    # rummerlab-website aborts a metrics request after 20s
+    assert serve.DOI_REQUEST_BUDGET_SECONDS <= 18
+
+
+@pytest.mark.parametrize("route", ["altmetric", "google-citations"])
+def test_hung_tor_is_tried_once_and_socks5_still_gets_a_turn(monkeypatch, clock, route):
+    used = []
     _crossref_answers(monkeypatch)
-    monkeypatch.setattr(sc._scholar_session, "get", get)
+    for session in (am._altmetric_session, sc._scholar_session):
+        monkeypatch.setattr(session, "get", _record(clock, used))
+
+    serve.app.test_client().get(f"/{route}/{DOI}")
+
+    assert used.count(CHAIN[0]) == 1
+    assert CHAIN[3] in used
+
+
+def test_blocked_tor_is_still_retried_within_a_budget(monkeypatch, clock):
+    used = []
+    _crossref_answers(monkeypatch)
+    blocked = _record(clock, used, hung=lambda _proxies: False, page="unusual traffic")
+    monkeypatch.setattr(sc._scholar_session, "get", blocked)
 
     serve.app.test_client().get(f"/google-citations/{DOI}")
 
+    assert used == CHAIN
+
+
+def test_hung_crossref_leaves_time_for_scholar(monkeypatch, clock):
+    sc._write_cache(DOI, "crossref", {"found": True, "data": CROSSREF}, cache_seconds=-1)
+    _seed_scholar()
+    used = []
+    monkeypatch.setattr(cr._crossref_session, "get", _hang(clock, []))
+    monkeypatch.setattr(sc._scholar_session, "get", _record(clock, used))
+
+    response = serve.app.test_client().get(f"/google-citations/{DOI}")
+
     assert CHAIN[3] in used
+    assert response.json["citations"] == 57
+    assert clock.now <= serve.DOI_REQUEST_BUDGET_SECONDS
+
+
+@pytest.mark.parametrize("previous", [57, None])
+@pytest.mark.parametrize("second_search_by", ["hung proxies", "no time left"])
+def test_unfinished_title_search_is_never_not_found(monkeypatch, clock, previous, second_search_by):
+    if previous:
+        _seed_scholar(previous)
+    _crossref_answers(monkeypatch)
+    used = []
+
+    def get(url, *, timeout, proxies, **_kwargs):
+        used.append(url)
+        if len(used) == 1:
+            clock.now += 1 if second_search_by == "hung proxies" else 17
+            return SimpleNamespace(
+                ok=True, status_code=200, url=url, text="<div>did not match any articles</div>"
+            )
+        clock.now += timeout
+        raise requests.Timeout("hung")
+
+    monkeypatch.setattr(sc._scholar_session, "get", get)
+
+    response = serve.app.test_client().get(f"/google-citations/{DOI}")
+
+    assert response.json["citations"] == previous
+    assert response.json["last_fetched_result"] == "error"
+    assert response.headers["Cache-Control"].startswith("public, max-age=300")
+
+
+def test_only_a_hung_tor_is_not_reported_as_blocked(monkeypatch, clock):
+    monkeypatch.setattr(sc, "get_request_proxy_chain", lambda: CHAIN[:3])
+    _seed_scholar()
+    _crossref_answers(monkeypatch)
+    used = []
+    monkeypatch.setattr(sc._scholar_session, "get", _record(clock, used))
+
+    response = serve.app.test_client().get(f"/google-citations/{DOI}")
+
+    assert len(used) == 1
+    assert (response.json["citations"], response.json["last_fetched_result"]) == (57, "error")
 
 
 @pytest.mark.parametrize(

@@ -36,8 +36,9 @@ SCHOLAR_DATA_DIR_ABS = os.path.abspath(SCHOLAR_DATA_DIR)
 DOI_CACHE_MAX_AGE = 86400  # 1 day
 # Failed or blocked lookups: absorbs bursts, but clients see a recovery within minutes
 DOI_FAILED_CACHE_MAX_AGE = 300
-# Seconds for all the upstream requests behind one DOI request; Gunicorn kills a worker at 120
-DOI_REQUEST_BUDGET_SECONDS = 60
+# Seconds for all the upstream requests behind one DOI request. rummerlab-website gives up after
+# 20s, so previously cached data has to be on its way before then
+DOI_REQUEST_BUDGET_SECONDS = 17
 
 
 def _validated_scholar_id(scholar_id: str) -> str | None:
