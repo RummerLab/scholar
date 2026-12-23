@@ -93,5 +93,5 @@ def is_fresh(last_fetched: str | None, fresh_seconds: int) -> bool:
             dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
         age = (datetime.now(dt.tzinfo) - dt).total_seconds()
         return 0 <= age <= fresh_seconds
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return False

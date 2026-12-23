@@ -91,7 +91,7 @@ def _years(work: dict[str, Any]) -> set[int]:
     for field in _YEAR_FIELDS:
         try:
             years.add(int(work[field]["date-parts"][0][0]))
-        except (KeyError, IndexError, TypeError, ValueError):
+        except KeyError, IndexError, TypeError, ValueError:
             pass
     return years
 

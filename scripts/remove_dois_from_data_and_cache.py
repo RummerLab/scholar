@@ -58,7 +58,7 @@ def main() -> int:
             try:
                 with path.open(encoding="utf-8") as f:
                     data = json.load(f)
-            except (json.JSONDecodeError, OSError):
+            except json.JSONDecodeError, OSError:
                 continue
             pubs = data.get("publications") or []
             kept = drop_excluded(pubs, to_remove)

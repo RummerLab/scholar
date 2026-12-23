@@ -103,7 +103,7 @@ def _load_title_cache() -> dict[str, Any]:
         try:
             with cache_file.open(encoding="utf-8") as f:
                 cache = json.load(f)
-        except (ValueError, OSError):
+        except ValueError, OSError:
             pass
     if not isinstance(cache, dict):
         cache = {}
@@ -153,7 +153,7 @@ def _coerce_int(value: Any) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -215,7 +215,7 @@ def crossref_response_from_message(message: dict[str, Any]) -> CrossrefResponse 
             url=str(url_val) if url_val else None,
             citation_count=citation_count,
         )
-    except (KeyError, IndexError, TypeError):
+    except KeyError, IndexError, TypeError:
         return None
 
 
@@ -280,7 +280,7 @@ def search_doi_by_title(pub_title: str, author_last_name: str) -> str | None:
     try:
         items = _search_items(pub_title.strip(), author_last_name or "")
         doi = _match_doi(items, pub_title.strip(), author_last_name or "")
-    except (CrossrefUnavailableError, AttributeError, KeyError, TypeError):
+    except CrossrefUnavailableError, AttributeError, KeyError, TypeError:
         return None
 
     cache[key] = doi
@@ -334,7 +334,7 @@ def is_recent_miss(title: str, author_last_name: str, context: str) -> bool:
     entry = _load_title_cache().get(_details_key(title, author_last_name, context))
     try:
         return datetime.now() - datetime.fromisoformat(entry["missed"]) < _DETAILS_MISS_AGE
-    except (TypeError, KeyError, ValueError):
+    except TypeError, KeyError, ValueError:
         return False
 
 
