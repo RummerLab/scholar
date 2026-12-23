@@ -103,6 +103,8 @@ def main() -> int:
     # Phase 1 (every run): no scholar cache yet + blocked/warning — refetch. Skip DOIs that already have scholar cache (e.g. 401) so they are not refetched every run.
     missing = all_dois - successful - with_scholar_cache
     refetch = missing | with_warning
+    # An Altmetric-only warning must not force a Scholar lookup, which risks a block
+    scholar_due = missing | list_cached_dois_with_warning(("scholar_",))
 
     if not all_dois:
         log.info("No DOIs found in scholar_data (empty or missing directory)")
@@ -134,7 +136,10 @@ def main() -> int:
                 # Warm Crossref cache (1-week) so Altmetric/Scholar use it
                 fetch_crossref_for_api(doi, force_refresh=False)
                 a = fetch_altmetric_score(doi, force_refresh=False)
-                if skip_scholar:
+                if doi not in scholar_due:
+                    s_found = False
+                    s_warning = None
+                elif skip_scholar:
                     s_found = False
                     s_warning = None
                     touch_scholar_cache(doi)

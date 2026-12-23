@@ -19,7 +19,7 @@ import requests
 import requests.adapters
 from bs4 import BeautifulSoup
 
-from .altmetric import fetch_altmetric_details
+from .altmetric import AltmetricUnavailableError, fetch_altmetric_details
 from .crossref import (
     CrossrefResponse,
     CrossrefUnavailableError,
@@ -74,6 +74,8 @@ GOOGLE_SCHOLAR_BASE = "https://scholar.google.com/scholar"
 ALLOWED_AUTHORS = ("Rummer", "Bergseth", "Wu")
 CACHE_SECONDS = 14 * 24 * 60 * 60  # 2 weeks
 CACHE_SECONDS_BLOCKED_OR_WARNING = 24 * 60 * 60  # 1 day when Scholar blocked or request failed
+# Half the daily revalidation interval, so the cron's own warnings expire before its next run
+CACHE_SECONDS_ALTMETRIC_WARNING = 12 * 60 * 60
 CACHE_SECONDS_CROSSREF = 30 * 24 * 60 * 60  # 1 month for Crossref API endpoint
 
 # Result of last fetch; stored in cache for debugging and revalidation
@@ -85,6 +87,7 @@ FETCH_RESULT_ERROR = "error"
 
 _NO_CROSSREF_METADATA = "Crossref returned no metadata (API error or DOI not found)"
 _CROSSREF_UNAVAILABLE_WARNING = "Crossref request failed; showing previously cached data"
+_ALTMETRIC_UNAVAILABLE_WARNING = "Altmetric request failed; showing previously cached data"
 CACHE_DIR = os.environ.get("DOI_METRICS_CACHE_DIR", "")
 if not CACHE_DIR:
     base = os.environ.get("CACHE_DIR", "cache")
@@ -258,12 +261,14 @@ def list_cached_dois_with_scholar_cache() -> set[str]:
     return dois
 
 
-def list_cached_dois_with_warning() -> set[str]:
+def list_cached_dois_with_warning(
+    prefixes: tuple[str, ...] = ("scholar_", "altmetric_"),
+) -> set[str]:
     """Return DOIs that have a scholar or altmetric cache entry with a warning (blocked/failed)."""
     dois: set[str] = set()
     if not os.path.isdir(CACHE_DIR):
         return dois
-    for prefix in ("scholar_", "altmetric_"):
+    for prefix in prefixes:
         for name in os.listdir(CACHE_DIR):
             if not name.startswith(prefix) or not name.endswith(".json"):
                 continue
@@ -593,41 +598,51 @@ class AltmetricResult:
     error_reason: str | None = None  # When found=False: why (for API JSON)
 
 
-def _altmetric_without_crossref(doi: str, cached: dict | None) -> AltmetricResult:
-    """Keep previous Altmetric data when authors cannot be checked; never cache a rejection."""
-    now_iso = datetime.now().isoformat()
-    if not cached or not cached.get("found"):
-        return AltmetricResult(
-            doi=doi,
-            score=None,
-            found=False,
-            last_fetch=now_iso,
-            last_fetched_result=FETCH_RESULT_ERROR,
-            error_reason=_NO_CROSSREF_METADATA,
-        )
+def _keep_previous_altmetric(doi: str, cached: dict | None, warning: str) -> AltmetricResult:
+    """
+    Serve what was cached before a failed lookup and mark it for retry.
+    Call only once the author is known to be allowed, or when ``cached`` was found.
+    """
+    previous = cached if cached and cached.get("found") else None
+    score = previous.get("score") if previous else None
+    details = previous.get("details") if previous else {"doi": doi, "score": None}
     _write_cache(
         doi,
         "altmetric",
         {
             "found": True,
-            "score": cached.get("score"),
-            "details": cached.get("details"),
+            "score": score,
+            "details": details,
             # Makes the revalidation script retry on its next run
-            "warning": _CROSSREF_UNAVAILABLE_WARNING,
+            "warning": warning,
             "last_fetched_result": FETCH_RESULT_ERROR,
         },
-        cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
-        previous_cached=cached,
+        cache_seconds=CACHE_SECONDS_ALTMETRIC_WARNING,
+        previous_cached=previous,
     )
     return AltmetricResult(
         doi=doi,
-        score=cached.get("score"),
+        score=score,
         found=True,
-        details=cached.get("details"),
-        last_fetch=now_iso,
-        last_successful_fetch=cached.get("last_successful_fetch"),
+        details=details,
+        last_fetch=datetime.now().isoformat(),
+        last_successful_fetch=previous.get("last_successful_fetch") if previous else None,
         last_fetched_result=FETCH_RESULT_ERROR,
     )
+
+
+def _altmetric_without_crossref(doi: str, cached: dict | None) -> AltmetricResult:
+    """Keep previous Altmetric data when authors cannot be checked; never cache a rejection."""
+    if not cached or not cached.get("found"):
+        return AltmetricResult(
+            doi=doi,
+            score=None,
+            found=False,
+            last_fetch=datetime.now().isoformat(),
+            last_fetched_result=FETCH_RESULT_ERROR,
+            error_reason=_NO_CROSSREF_METADATA,
+        )
+    return _keep_previous_altmetric(doi, cached, _CROSSREF_UNAVAILABLE_WARNING)
 
 
 def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricResult:
@@ -712,7 +727,11 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
             error_reason=reason,
         )
 
-    details = fetch_altmetric_details(doi)
+    try:
+        details = fetch_altmetric_details(doi)
+    except AltmetricUnavailableError as e:
+        logger.warning("Altmetric fetch failed for DOI %s: %s", doi, e)
+        return _keep_previous_altmetric(doi, cached, _ALTMETRIC_UNAVAILABLE_WARNING)
     if details:
         details_dict = asdict(details)
         score = details.score

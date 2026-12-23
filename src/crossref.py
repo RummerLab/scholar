@@ -48,8 +48,12 @@ CROSSREF_WORKS = f"{CROSSREF_BASE}/works"
 # Statuses that mean the DOI is not in Crossref; other failures may succeed on retry
 _NOT_FOUND_STATUSES = (404, 410)
 
+# Title cache files without this marker stored failed searches as misses (``None``)
+_TITLE_CACHE_VERSION_KEY = "_version"
+_TITLE_CACHE_VERSION = 2
+
 _logged_failures: set[str] = set()
-_crossref_title_cache: dict[str, str | None] | None = None
+_crossref_title_cache: dict[str, Any] | None = None
 
 
 def _title_cache_file() -> Path | None:
@@ -62,19 +66,25 @@ def _cache_key(title: str, author: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def _load_title_cache() -> dict[str, str | None]:
+def _load_title_cache() -> dict[str, Any]:
     global _crossref_title_cache
     if _crossref_title_cache is not None:
         return _crossref_title_cache
+    cache: Any = {}
     cache_file = _title_cache_file()
-    if cache_file is None or not cache_file.is_file():
-        _crossref_title_cache = {}
-        return _crossref_title_cache
-    try:
-        with cache_file.open(encoding="utf-8") as f:
-            _crossref_title_cache = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        _crossref_title_cache = {}
+    if cache_file is not None and cache_file.is_file():
+        try:
+            with cache_file.open(encoding="utf-8") as f:
+                cache = json.load(f)
+        except (ValueError, OSError):
+            pass
+    if not isinstance(cache, dict):
+        cache = {}
+    if cache.get(_TITLE_CACHE_VERSION_KEY) != _TITLE_CACHE_VERSION:
+        # Unversioned misses may only be old outages, so search those titles again
+        cache = {key: doi for key, doi in cache.items() if doi is not None}
+        cache[_TITLE_CACHE_VERSION_KEY] = _TITLE_CACHE_VERSION
+    _crossref_title_cache = cache
     return _crossref_title_cache
 
 
@@ -181,12 +191,30 @@ def crossref_response_from_message(message: dict[str, Any]) -> CrossrefResponse 
         return None
 
 
+def _match_doi(items: list[dict[str, Any]], author_last_name: str) -> str | None:
+    """First DOI whose authors include the family name, or first DOI if no name is given."""
+    author_lower = author_last_name.strip().lower()
+    for item in items:
+        doi = item.get("DOI")
+        if not doi:
+            continue
+        if not author_lower:
+            return doi
+        for author in item.get("author", []):
+            if isinstance(author, dict) and author_lower in (author.get("family") or "").lower():
+                return doi
+    return None
+
+
 def search_doi_by_title(pub_title: str, author_last_name: str) -> str | None:
     """
     Search Crossref by publication title and author; return the best-matching DOI.
 
     HTTP requests are cached for 1 month. Uses the Crossref REST API
     /works endpoint with query.title and query.author.
+
+    The result of a successful search is cached, including "no match". A failed
+    search returns None without being cached, so a later call retries it.
     """
     if not pub_title or not pub_title.strip():
         return None
@@ -210,45 +238,28 @@ def search_doi_by_title(pub_title: str, author_last_name: str) -> str | None:
         }
         resp = _crossref_session.get(CROSSREF_WORKS, params=params, headers=headers, timeout=30)
         if not resp.ok:
-            cache[key] = None
-            _save_title_cache()
-            return None
+            raise CrossrefUnavailableError(f"HTTP {resp.status_code}")
 
-        data = resp.json()
-        items = data.get("message", {}).get("items", [])
-        if not items:
-            cache[key] = None
-            _save_title_cache()
-            return None
-
-        author_lower = author_last_name.strip().lower() if author_last_name else ""
-        for item in items:
-            doi = item.get("DOI")
-            if not doi:
-                continue
-            if author_lower:
-                authors = item.get("author", [])
-                for a in authors:
-                    if isinstance(a, dict) and author_lower in (a.get("family") or "").lower():
-                        cache[key] = doi
-                        _save_title_cache()
-                        return doi
-            else:
-                cache[key] = doi
-                _save_title_cache()
-                return doi
-        # No author filter, or no author match: return first result if no author given
-        result = items[0].get("DOI") if not author_lower else None
-        cache[key] = result
-        _save_title_cache()
-        return result
-    except (requests.RequestException, KeyError, TypeError, IndexError) as e:
+        items = resp.json()["message"]["items"]
+        if not isinstance(items, list):
+            raise ValueError("no item list in response")
+        doi = _match_doi(items, author_last_name or "")
+    except (
+        CrossrefUnavailableError,
+        requests.RequestException,
+        ValueError,
+        AttributeError,
+        KeyError,
+        TypeError,
+    ) as e:
         if "crossref_title_search" not in _logged_failures:
             print_warn(f"Crossref title search failed for '{pub_title[:50]}...': {e}")
             _logged_failures.add("crossref_title_search")
-        cache[key] = None
-        _save_title_cache()
         return None
+
+    cache[key] = doi
+    _save_title_cache()
+    return doi
 
 
 def fetch_crossref_details(doi: str, force_refresh: bool = False) -> CrossrefResponse | None:
