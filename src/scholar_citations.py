@@ -20,6 +20,7 @@ import requests.adapters
 from bs4 import BeautifulSoup
 
 from .altmetric import AltmetricUnavailableError, fetch_altmetric_details
+from .atomic_json import write_json_atomic
 from .crossref import (
     CrossrefResponse,
     CrossrefUnavailableError,
@@ -315,8 +316,7 @@ def touch_scholar_cache(doi: str) -> bool:
     data["fetched_at"] = now.isoformat()
     data["expires_at"] = (now + timedelta(seconds=ttl)).isoformat()
     try:
-        with p.open("w", encoding="utf-8") as f:
-            json.dump(data, f)
+        write_json_atomic(p, data)
     except OSError:
         return False
     return True
@@ -387,8 +387,7 @@ def _write_cache(
         )
         return
     try:
-        with p.open("w", encoding="utf-8") as f:
-            json.dump(data, f)
+        write_json_atomic(p, data)
     except OSError as e:
         logger.warning("Failed to write DOI metrics cache: %s", e)
 

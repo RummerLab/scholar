@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .atomic_json import write_json_atomic
 from .path_safety import safe_path_under
 
 SCHEMA_VERSION = 1
@@ -57,8 +58,7 @@ def save_author(
     if bump_last_fetched:
         author["last_fetched"] = datetime.now().isoformat()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(author, f, indent=4)
+    write_json_atomic(path, author, indent=4)
     logger.debug("Saved author data to %s", path)
 
 
