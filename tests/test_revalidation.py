@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from src import scholar_citations as sc
+from src.excluded_dois import add_exclusions
 
 BLOCKED = "Google Scholar blocked requests on all proxies (CAPTCHA/IP block)"
 
@@ -17,6 +18,7 @@ BLOCKED = "Google Scholar blocked requests on all proxies (CAPTCHA/IP block)"
 def script(monkeypatch, tmp_path):
     """The script with fake lookups; ``script.calls`` records what each one was asked for."""
     monkeypatch.setattr(sc, "CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("SCHOLAR_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.syspath_prepend(str(Path(__file__).parent.parent / "scripts"))
     handlers, level = logging.root.handlers[:], logging.root.level
     module = importlib.import_module("revalidate_doi_metrics")
@@ -266,3 +268,16 @@ def test_one_doi_that_always_fails_does_not_starve_stale_ones(script, monkeypatc
     _run(script)
 
     assert script.calls["scholar"] == [_doi(1), _doi(2)]
+
+
+def test_excluded_dois_are_not_looked_up_again(script, tmp_path):
+    """An API request can recreate the cache of a DOI that was removed."""
+    add_exclusions(str(tmp_path / "data"), {"10.1/missing", "10.1/warned", "10.1/stale"})
+    script.dois = {"10.1/missing", "10.1/kept"}
+    _put("10.1/warned", "scholar", 1, warning=BLOCKED)
+    _put("10.1/stale", "scholar", 30, citations=1)
+
+    assert script.main() == 0
+
+    assert script.calls["scholar"] == ["10.1/kept"]
+    assert script.calls["altmetric"] == ["10.1/kept"]

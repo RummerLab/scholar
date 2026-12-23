@@ -23,10 +23,15 @@ class JsonFormatter(logging.Formatter):
 
 
 def setup_logging(
-    level: str | int = "INFO",
+    level: str | int | None = None,
     json_format: bool | None = None,
 ) -> None:
-    """Configure root logger with console and optional JSON format."""
+    """Send all logging to stdout, once, as text or JSON. Every entry point calls this.
+
+    ``level`` defaults to ``LOG_LEVEL``, and ``json_format`` to ``LOG_FORMAT=json``.
+    """
+    if level is None:
+        level = os.environ.get("LOG_LEVEL", "INFO")
     if json_format is None:
         json_format = os.environ.get("LOG_FORMAT", "text").lower() == "json"
 
@@ -35,6 +40,9 @@ def setup_logging(
         level if isinstance(level, int) else getattr(logging, level.upper(), logging.INFO)
     )
 
+    # A title the console cannot encode must not lose the whole message
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     handler = logging.StreamHandler(sys.stdout)
     handler.setLevel(root.level)
     if json_format:

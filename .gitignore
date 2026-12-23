@@ -157,7 +157,6 @@ html_cache/
 # Custom
 google-credentials.json
 scholar_data/*.json
-downloaded_files/
 cache/
 app.txt
 .DS_Store

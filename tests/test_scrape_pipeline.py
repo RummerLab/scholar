@@ -1,11 +1,14 @@
 """Offline multi-run tests for the scrape pipeline (main.py), with a fake ``scholarly``."""
 
 import copy
+import importlib
 import json
 import os
 import signal
+import sys
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 import requests
@@ -13,9 +16,10 @@ from scholarly import _navigator as scholarly_navigator
 
 import main
 from src import doi as doi_module
-from src import doi_resolver, journal_impact_factor, scholar_fetcher
+from src import doi_resolver, journal_impact_factor, scholar_fetcher, serve
 from src.config import Config
 from src.doi_resolver import resolve_doi_for_publication
+from src.excluded_dois import EXCLUDED_FILENAME, add_exclusions, load_exclusions
 
 SCHOLAR_ID = "ynWS968AAAAJ"
 
@@ -37,7 +41,7 @@ class FakeScholarly:
     def search_author_id(self, scholar_id):
         return {"scholar_id": scholar_id, "name": "Jodie L Rummer", "container_type": "Author"}
 
-    def fill(self, obj, sections=()):
+    def fill(self, obj, sections=None):
         if obj.get("scholar_id") == SCHOLAR_ID:
             if "profile" in self.fail:
                 raise RuntimeError("blocked")
@@ -616,3 +620,75 @@ def test_finished_publications_without_a_doi_are_not_searched_again(
 
     assert pipeline.run() == 0
     assert doi_org.searches == ["Paper A", "Paper B", "Paper C"]
+
+
+def _remove(pipeline, monkeypatch, *dois):
+    """Run the removal script against the pipeline's data and an empty cache."""
+    monkeypatch.syspath_prepend(str(Path(__file__).parent.parent / "scripts"))
+    script = importlib.import_module("remove_dois_from_data_and_cache")
+    monkeypatch.setattr(script, "CACHE_DIR", str(pipeline.data_dir / "cache"))
+    monkeypatch.setenv("SCHOLAR_DATA_DIR", str(pipeline.data_dir))
+    monkeypatch.setattr(sys, "argv", ["remove", *dois])
+    assert script.main() == 0
+
+
+def _published(pipeline):
+    return [p["author_pub_id"] for p in pipeline.load()["publications"]]
+
+
+def test_removed_doi_stays_removed_by_later_scrapes(pipeline, monkeypatch):
+    assert pipeline.run() == 0
+    _remove(pipeline, monkeypatch, "10.1234/a")
+    assert _published(pipeline) == ["B", "C"]
+    assert load_exclusions(str(pipeline.data_dir)) == {"10.1234/a", "A"}
+
+    # Matched on the ID, so neither a failing fill nor a lost DOI brings it back
+    pipeline.fake.fail = {"A"}
+    assert pipeline.run() == 0
+    assert _published(pipeline) == ["B", "C"]
+    assert "A" not in pipeline.fake.calls
+
+
+def test_excluded_doi_without_a_known_id_is_dropped_after_lookup(pipeline):
+    add_exclusions(str(pipeline.data_dir), {"10.1234/a"})
+    assert pipeline.run() == 0
+    assert _published(pipeline) == ["B", "C"]
+
+
+def test_removal_during_a_run_is_honoured(pipeline):
+    data_dir = str(pipeline.data_dir)
+    pipeline.fake.on_fill = lambda key: add_exclusions(data_dir, {"A"}) if key == "B" else None
+    assert pipeline.run() == 0
+    assert _published(pipeline) == ["B", "C"]
+
+
+def test_unreadable_exclusion_list_is_not_ignored_or_replaced(tmp_path):
+    (tmp_path / EXCLUDED_FILENAME).mkdir()
+    with pytest.raises(OSError):
+        add_exclusions(str(tmp_path), {"10.1234/a"})
+
+
+def test_exclusion_list_is_not_listed_as_a_scholar(tmp_path, monkeypatch):
+    add_exclusions(str(tmp_path), {"10.1234/a"})
+    monkeypatch.setattr(serve, "SCHOLAR_DATA_DIR_ABS", str(tmp_path))
+    assert serve.app.test_client().get("/scholars").get_json() == {"scholars": []}
+
+
+def test_conference_publications_get_standardised_authors(monkeypatch):
+    monkeypatch.setattr(main, "resolve_doi_for_publication", pytest.fail)
+    pub = {"bib": {"journal": "Symposium on Fish", "author": "Ann McCormick and JL Rummer"}}
+    enriched = main._enrich_publication(pub, "Jodie L Rummer", None)
+    assert enriched["bib"]["authors_standardised"] == "McCormick, A., Rummer, J. L."
+
+
+def test_coauthors_are_filled_without_their_publication_lists(monkeypatch):
+    asked = []
+
+    class Fake:
+        def fill(self, obj, sections=None):
+            asked.append(sections)
+            return obj
+
+    monkeypatch.setattr(scholar_fetcher, "scholarly", Fake())
+    scholar_fetcher.fill_coauthor({"scholar_id": "co1"})
+    assert set(asked[0]) == {"basics", "indices", "counts", "public_access"}

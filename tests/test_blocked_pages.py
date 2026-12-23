@@ -78,7 +78,7 @@ class BlockedScholarly(FakeScholarly):
         self.blocked = True
         self.blocked_coauthors = False
 
-    def fill(self, obj, sections=()):
+    def fill(self, obj, sections=None):
         if obj.get("scholar_id") == SCHOLAR_ID:
             obj = super().fill(obj)
             obj["publications"] = [{**row, "bib": dict(row["bib"])} for row in self.rows]
@@ -540,3 +540,16 @@ def test_listing_only_record_follows_the_listing(blocked):
 def test_listing_venue_that_names_no_journal(blocked, citation, fields):
     candidate = work("A", **fields)
     assert only_a(blocked, entry("A", citation=citation), candidate)["doi"] == "10.1234/a"
+
+
+@pytest.mark.parametrize("doi", ["10.9999/a", ""])
+def test_stored_record_gets_its_author_names_standardised_again(blocked, doi):
+    record = stored_record("A", doi=doi)
+    record["bib"] |= {"author": "Jodie L Rummer", "authors_standardised": "Wrong, W."}
+    blocked.write({"publications": [record]})
+    blocked.fake.rows = [entry("A")]
+    blocked.crossref.works = []
+
+    assert blocked.run() == 0
+
+    assert blocked.pubs()["A"]["bib"]["authors_standardised"] == "Rummer, J. L."

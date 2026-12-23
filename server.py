@@ -11,7 +11,7 @@ from src.logging_config import setup_logging
 from src.serve import app
 
 # So WARNING logs (e.g. 401 reasons, Crossref failures) appear in Docker logs
-setup_logging(level=os.environ.get("LOG_LEVEL", "INFO"))
+setup_logging()
 
 if __name__ == "__main__":
     # Local development only. Docker `web` image runs Gunicorn (see `web/Dockerfile`).

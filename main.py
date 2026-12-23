@@ -14,6 +14,7 @@ from src.checkpoint import Checkpoint
 from src.config import Config
 from src.crossref_details import CrossrefFallback, is_conference_venue, merge_stored
 from src.doi_resolver import resolve_doi_for_publication
+from src.excluded_dois import drop_excluded, load_exclusions
 from src.logging_config import setup_logging
 from src.output import checkpoint_path_by_id, is_fresh, load_author_by_id, save_author_by_id
 from src.publication_merge import (
@@ -42,6 +43,7 @@ def _journal_name(bib: dict) -> str:
 def _enrich_publication(pub: dict, author_name: str, previous_pub: dict | None) -> dict:
     """Add standardised authors and DOI fields to a freshly filled publication."""
     bib = pub.setdefault("bib", {})
+    bib["authors_standardised"] = standardise_authors(bib.get("author", ""))
 
     if is_conference_venue(_journal_name(bib)):
         pub.update(dict.fromkeys(_DOI_FIELDS, ""))
@@ -63,7 +65,6 @@ def _enrich_publication(pub: dict, author_name: str, previous_pub: dict | None) 
         doi_res = stored
 
     pub.update({key: doi_res.get(key) or "" for key in _DOI_FIELDS})
-    bib["authors_standardised"] = standardise_authors(bib.get("author", ""))
     return pub
 
 
@@ -198,8 +199,9 @@ def _fetch(
         log.exception("Fetch failed: %s", e)
         return None
 
-    listing = unique_publications(author.get("publications"))
-    previous_pubs = unique_publications(previous.get("publications"))
+    excluded = load_exclusions(config.scholar_data_dir)
+    listing = drop_excluded(unique_publications(author.get("publications")), excluded)
+    previous_pubs = drop_excluded(unique_publications(previous.get("publications")), excluded)
     if is_suspicious_shrink(len(previous_pubs), len(listing)):
         if not config.allow_publication_shrink:
             log.error(
@@ -215,7 +217,7 @@ def _fetch(
 
     fallback = CrossrefFallback(author.get("name", ""))
 
-    # Publications first: coauthor profiles matter less.
+    # Publications first: coauthors matter less.
     publications, failed_pubs = _collect(
         "publications",
         listing,
@@ -252,7 +254,8 @@ def _fetch(
             config.coauthor_delay_seconds,
         )
 
-    author["publications"] = publications
+    # Listed entries have no DOI yet, and a removal can happen while a run is going.
+    author["publications"] = drop_excluded(publications, load_exclusions(config.scholar_data_dir))
     author["coauthors"] = coauthors
     crossref_failed = fallback.failed * 2 > fallback.lookups
     return author, failed_pubs, failed_coauthors, crossref_failed

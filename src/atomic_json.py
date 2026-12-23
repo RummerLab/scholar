@@ -1,4 +1,4 @@
-"""Atomic JSON writes for files shared between the web and cron containers."""
+"""Atomic writes for files shared between the web and cron containers."""
 
 import json
 import os
@@ -9,13 +9,17 @@ from typing import Any
 
 
 def write_json_atomic(path: str | os.PathLike[str], data: Any, **dump_kwargs: Any) -> None:
-    """Write ``data`` to ``path`` so readers see the old file or the new one, never part of one.
+    """Write ``data`` as JSON with :func:`write_text_atomic`."""
+    write_text_atomic(path, json.dumps(data, **dump_kwargs))  # fails before touching the disk
+
+
+def write_text_atomic(path: str | os.PathLike[str], text: str) -> None:
+    """Write ``text`` to ``path`` so readers see the old file or the new one, never part of one.
 
     The temporary file sits beside the target (so the rename stays on one filesystem) and does
     not end in ``.json`` (``/scholars`` lists those). An existing file keeps its mode.
     """
     target = Path(path)
-    text = json.dumps(data, **dump_kwargs)  # fail before touching the disk
     tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
