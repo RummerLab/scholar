@@ -77,6 +77,51 @@ def test_add_impact_factor_appends_to_available_sheet(monkeypatch):
     assert worksheet.appended_rows == [["nature", "64.8"]]
 
 
+class BrokenWorksheet(FakeWorksheet):
+    """Sheet that answers every call with a quota error."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def col_values(self, col):
+        self.calls += 1
+        raise RuntimeError("APIError 429")
+
+    def append_row(self, values):
+        self.calls += 1
+        raise RuntimeError("APIError 429")
+
+
+def test_load_impact_factor_survives_api_error(monkeypatch):
+    """A quota error means "unavailable"; it must not stop a scrape."""
+    worksheet = BrokenWorksheet()
+    monkeypatch.setattr(journal_impact_factor, "_worksheet", worksheet)
+
+    assert journal_impact_factor.load_impact_factor() == {}
+    journal_impact_factor.add_impact_factor("nature", "")
+
+    assert worksheet.calls == 1  # no appends to a sheet that could not be read
+
+
+def test_add_impact_factor_stops_after_api_error(monkeypatch):
+    worksheet = BrokenWorksheet()
+    monkeypatch.setattr(journal_impact_factor, "_worksheet", worksheet)
+
+    journal_impact_factor.add_impact_factor("nature", "")
+    journal_impact_factor.add_impact_factor("science", "")
+
+    assert worksheet.calls == 1
+
+
+@pytest.mark.parametrize("factors", [["5.0", ""], ["", "5.0"]])
+def test_load_impact_factor_prefers_filled_duplicate(monkeypatch, factors):
+    worksheet = FakeWorksheet({1: ["Journal", "Nature", "nature"], 2: ["IF", *factors]})
+    monkeypatch.setattr(journal_impact_factor, "_worksheet", worksheet)
+
+    assert journal_impact_factor.load_impact_factor() == {"nature": "5.0"}
+
+
 @pytest.mark.integration
 @pytest.mark.credentials
 @pytest.mark.skipif(
