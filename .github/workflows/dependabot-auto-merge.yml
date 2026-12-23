@@ -169,7 +169,7 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+        run: pip install --require-hashes -r requirements-dev.lock
 
       - name: Ruff
         run: ruff check .
@@ -177,16 +177,50 @@ jobs:
         run: pytest -q -m "not integration and not credentials"
 
   auto-merge:
-    name: Enable auto-merge
+    name: Merge after Release checks
     needs: [classify, validate]
     if: >
       needs.classify.outputs.eligible_update == 'true' &&
       needs.validate.result == 'success'
     runs-on: ubuntu-latest
+    # Longer than the wait below: CI's image jobs alone may take 45 minutes.
+    timeout-minutes: 90
     permissions:
+      checks: read
       contents: write
       pull-requests: write
     steps:
+      # main has no required checks, so `gh pr merge --auto` would not wait.
+      - name: Wait for Release checks on this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WAIT_SECONDS: '4500'
+          POLL_SECONDS: '30'
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + WAIT_SECONDS))
+          while true; do
+            # The check appears only once the jobs it needs have finished.
+            if result="$(gh api "repos/${REPO}/commits/${HEAD_SHA}/check-runs?check_name=Release%20checks&filter=latest" \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.id) | last
+                | if . == null then "missing" elif .status != "completed" then .status else .conclusion end')"; then
+              case "$result" in
+                success) echo "Release checks passed on ${HEAD_SHA}."; exit 0 ;;
+                missing|queued|in_progress|waiting|pending|requested) echo "Release checks: ${result}" ;;
+                *) echo "Release checks concluded '${result}'; not merging." >&2; exit 1 ;;
+              esac
+            else
+              echo "Could not read check runs; retrying." >&2
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "Timed out waiting for Release checks; not merging." >&2
+              exit 1
+            fi
+            sleep "$POLL_SECONDS"
+          done
+
       - name: Skip if blocking reviews / conflicts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -198,7 +232,7 @@ jobs:
           pr_json="$(gh api "repos/${OWNER}/${REPO}/pulls/${PR}")"
           mergeable="$(printf '%s' "$pr_json" | jq -r '.mergeable')"
           if [ "$mergeable" = "false" ]; then
-            echo "PR not mergeable; skipping auto-merge enablement." >&2
+            echo "PR not mergeable; skipping merge." >&2
             exit 0
           fi
           reviews="$(gh api "repos/${OWNER}/${REPO}/pulls/${PR}/reviews" --paginate)"
@@ -209,12 +243,12 @@ jobs:
           fi
           echo "proceed=true" >> "$GITHUB_ENV"
 
-      - name: Enable auto-merge (squash; wait for required checks)
+      - name: Squash merge the checked commit
         if: env.proceed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          gh pr merge --auto --squash "$PR_URL"
-          echo "Auto-merge enabled. GitHub will merge only after all required checks pass."
+          gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"

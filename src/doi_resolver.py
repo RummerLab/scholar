@@ -7,6 +7,7 @@ import requests
 
 from .doi import (
     are_urls_equal,
+    correct_stored_doi,
     get_doi,
     get_doi_from_title,
     get_doi_link,
@@ -14,6 +15,7 @@ from .doi import (
     get_doi_short,
     get_doi_short_link,
 )
+from .doi_utils import normalize_doi
 from .retry import with_retry
 
 logger = logging.getLogger(__name__)
@@ -25,6 +27,29 @@ def _get_doi_impl(url: str, author: str) -> str | None:
 
 def _get_doi_from_title_impl(title: str, author: str) -> str | None:
     return get_doi_from_title(title, author)
+
+
+def _find_doi(pub_url: str, pub_title: str, author: str) -> str | None:
+    """Look up by URL, then by title. A Google Scholar URL can only be found by title."""
+    scholar_url = bool(pub_url) and urlparse(pub_url).hostname == "scholar.google.com"
+    if scholar_url and pub_title:
+        # Errors propagate, so that the caller's retries apply
+        return _get_doi_from_title_impl(pub_title, author)
+
+    if pub_url:
+        try:
+            if doi := _get_doi_impl(pub_url, author):
+                return doi
+        except Exception as e:
+            logger.warning("DOI lookup failed for %s: %s", pub_url[:80], e)
+
+    if not pub_title:
+        return None
+    try:
+        return _get_doi_from_title_impl(pub_title, author)
+    except Exception as e:
+        logger.warning("DOI title search failed for %s: %s", pub_title[:60], e)
+        return None
 
 
 @with_retry(
@@ -55,17 +80,15 @@ def resolve_doi_for_publication(
         "doi_resolved_link": "",
     }
 
-    doi = previous_doi
-    if not doi:
-        host = urlparse(pub_url).hostname
-        if host and host == "scholar.google.com" and pub_title:
-            doi = _get_doi_from_title_impl(pub_title, author_last_name)
-        else:
-            try:
-                doi = _get_doi_impl(pub_url, author_last_name)
-            except Exception as e:
-                logger.warning("DOI lookup failed for %s: %s", pub_url[:80], e)
-                doi = None
+    if previous_doi:
+        doi = correct_stored_doi(previous_doi)
+        if doi != normalize_doi(previous_doi):
+            logger.warning("Corrected stored DOI %s to %s", previous_doi, doi)
+            # The stored links belong to the wrong DOI
+            previous_doi_link = previous_doi_short = None
+            previous_doi_short_link = previous_doi_resolved_link = None
+    else:
+        doi = normalize_doi(_find_doi(pub_url, pub_title, author_last_name))
 
     if not doi:
         logger.warning("DOI not found for %s", pub_title[:60] if pub_title else pub_url)
@@ -76,7 +99,8 @@ def resolve_doi_for_publication(
 
     doi_link = previous_doi_link or get_doi_link(doi)
     result["doi_link"] = doi_link or ""
-    if previous_doi_resolved_link is not None:
+    # A blank value may only be from an outage, so it is looked up again
+    if previous_doi_resolved_link:
         result["doi_resolved_link"] = previous_doi_resolved_link
     elif doi_link:
         resolved = get_doi_resolved_link(doi)
