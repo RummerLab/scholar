@@ -43,6 +43,8 @@ def _split_citation(citation: str) -> tuple[str, str]:
     text = re.sub(r",?\s*\b(?:19|20)\d\d$", "", (citation or "").strip())
     venue = re.split(r"\s+(?=\d)|,\s*(?=\d)", text, maxsplit=1)[0].strip(" ,")
     volume = re.match(r"\s+(\d+)(?![\d.\-\u2013])", text[len(venue) :])
+    if venue.lower() in ("null", "na"):  # Scholar's placeholders
+        venue = ""
     return venue, volume.group(1) if volume else ""
 
 
@@ -54,6 +56,10 @@ def _venue_key(venue: str) -> str:
 def _venue_agrees(venue: str, work: dict[str, Any]) -> bool:
     names = [*(work.get("container-title") or []), *(work.get("short-container-title") or [])]
     if not venue or not names:
+        return True
+    # Scholar often lists only the publisher of a book or chapter: "Elsevier" for "Elsevier BV"
+    is_book = str(work.get("type")).startswith("book")
+    if is_book and _venue_key(work.get("publisher")).startswith(_venue_key(venue)):
         return True
     truncated = venue.endswith(("\u2026", "..."))
     wanted = _venue_key(venue)

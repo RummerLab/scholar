@@ -524,3 +524,19 @@ def test_listing_only_record_follows_the_listing(blocked):
 
     bib = blocked.pubs()["A"]["bib"]
     assert (bib["pub_year"], bib["citation"]) == ("2015", "New venue, 2015")
+
+
+@pytest.mark.parametrize(
+    ("citation", "fields"),
+    [
+        pytest.param("Null, 2014", {}, id="Scholar's placeholder venue"),
+        pytest.param(
+            "Elsevier, 2014",
+            {"type": "book-chapter", "publisher": "Elsevier BV"},
+            id="publisher listed for a chapter",
+        ),
+    ],
+)
+def test_listing_venue_that_names_no_journal(blocked, citation, fields):
+    candidate = work("A", **fields)
+    assert only_a(blocked, entry("A", citation=citation), candidate)["doi"] == "10.1234/a"
