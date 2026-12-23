@@ -1,5 +1,6 @@
 """Offline release-policy tests; never resolve packages or create releases."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from scripts.dependency_release import (
     frontend_graph,
     graph_problems,
     lock_graph,
+    locked_versions,
     next_version,
     upgrade_constraints,
 )
@@ -153,13 +155,18 @@ def test_runtime_transitive_update_releases(tmp_path, monkeypatch):
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def repository_copy(tmp_path, name, old, new):
-    """Copy the dependency files, replacing one piece of text."""
+def repository_copy(tmp_path, name, package, replacement):
+    """Copy the dependency files, replacing one package's line.
+
+    Matching by name keeps these tests passing when a real floor changes.
+    """
     for filename in ("requirements.txt", "requirements-dev.txt", *(lock for lock, _ in LOCKS)):
         content = (ROOT / filename).read_text()
         if filename == name:
-            assert old in content
-            content = content.replace(old, new)
+            content, count = re.subn(
+                rf"^{package}(?=[<>=!~\[]).*$", replacement, content, flags=re.MULTILINE
+            )
+            assert count == 1
         (tmp_path / filename).write_text(content)
     return tmp_path
 
@@ -170,9 +177,7 @@ def test_current_locks_satisfy_the_requirements():
 
 def test_floor_above_the_locked_version_fails(tmp_path):
     # The change Dependabot proposed in #169.
-    root = repository_copy(
-        tmp_path, "requirements.txt", "bibtexparser>=1.4,<2", "bibtexparser>=2.1.0,<3"
-    )
+    root = repository_copy(tmp_path, "requirements.txt", "bibtexparser", "bibtexparser>=2.1.0,<3")
     problems = direct_problems(root)
     assert [problem.split(":")[0] for problem in problems] == [lock for lock, _ in LOCKS]
     assert all("does not satisfy bibtexparser" in problem for problem in problems)
@@ -180,13 +185,14 @@ def test_floor_above_the_locked_version_fails(tmp_path):
         check(root)
 
 
-def test_floor_the_lock_already_meets_passes(tmp_path):
-    root = repository_copy(tmp_path, "requirements.txt", "flask>=3.1.3", "flask>=3.0")
+def test_floor_raised_to_the_locked_version_passes(tmp_path):
+    version = locked_versions(ROOT / "requirements.lock")["flask"]
+    root = repository_copy(tmp_path, "requirements.txt", "flask", f"flask>={version}")
     assert direct_problems(root) == []
 
 
 def test_package_missing_from_a_lock_fails(tmp_path):
-    root = repository_copy(tmp_path, "requirements.lock", "\nflask==", "\nnot-flask==")
+    root = repository_copy(tmp_path, "requirements.lock", "flask", "not-flask==0")
     assert any("requirements.lock: flask>=" in problem for problem in direct_problems(root))
 
 
