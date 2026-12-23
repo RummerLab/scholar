@@ -66,13 +66,20 @@ jobs:
       - name: Verify Chromium and scraper schedule
         run: |
           docker run --rm --network none --entrypoint python "$IMAGE:$TAG" -c '
-          from playwright.sync_api import sync_playwright
-          with sync_playwright() as p:
-              browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
-              page = browser.new_page()
-              page.set_content("<title>Scholar smoke</title>")
-              assert page.title() == "Scholar smoke"
-              browser.close()
+          import http.server, threading
+          from src.doi import _fetch_html_with_stealthy_fetcher
+
+          class Page(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html")
+                  self.end_headers()
+                  self.wfile.write(b"<title>Scholar smoke</title>")
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+          threading.Thread(target=server.serve_forever, daemon=True).start()
+          html = _fetch_html_with_stealthy_fetcher(f"http://127.0.0.1:{server.server_port}/")
+          assert html and "Scholar smoke" in html
           '
           docker run --rm --network none --entrypoint sh "$IMAGE-cron:$TAG" -ec '
           test -x /usr/sbin/cron
