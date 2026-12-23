@@ -170,12 +170,28 @@ def _parse_embed_response(data: dict[str, Any]) -> AltmetricEmbedResponse:
     )
 
 
+def _has_metrics(embed: AltmetricEmbedResponse) -> bool:
+    """True if any metric was read; 0 counts, an error object does not."""
+    values = [
+        embed.score,
+        embed.cited_by_posts_count,
+        embed.cited_by_accounts_count,
+        embed.cited_by_msm_count,
+        embed.cited_by_bluesky_count,
+        embed.cited_by_tweeters_count,
+        embed.cited_by_peer_review_sites_count,
+        _coerce_int((embed.readers or {}).get("mendeley")),
+    ]
+    return any(value is not None for value in values)
+
+
 def _fetch_altmetric_embed(
     altmetric_id: str, force_refresh: bool = False
 ) -> AltmetricEmbedResponse | None:
     """
     Fetch Altmetric badge embed data for a given Altmetric ID. Cached 1 week.
-    Returns None if the data could not be read, including on a 404.
+    Returns None if the data could not be read, including on a 404 and on a
+    response that holds none of the metrics.
     """
     url = f"{ALT_EMBED_BASE}/{altmetric_id}?callback=_altmetric.embed_callback"
     headers = {
@@ -204,7 +220,10 @@ def _fetch_altmetric_embed(
         data = json.loads(json_str)
         if not isinstance(data, dict):
             raise ValueError("embed JSON is not an object")
-        return _parse_embed_response(data)
+        embed = _parse_embed_response(data)
+        if not _has_metrics(embed):
+            raise ValueError("embed JSON holds no metrics")
+        return embed
     except ValueError as e:
         _evict_from_http_cache(_altmetric_embed_session, resp)
         if altmetric_id not in _logged_failures:

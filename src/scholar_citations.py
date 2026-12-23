@@ -611,12 +611,19 @@ class AltmetricResult:
 
 
 def _keep_previous_altmetric(
-    doi: str, cached: dict | None, warning: str, *, partial: dict | None = None
+    doi: str,
+    cached: dict | None,
+    warning: str,
+    *,
+    partial: dict | None = None,
+    refetch: bool = False,
 ) -> AltmetricResult:
     """
     Serve what was cached before a failed lookup and mark it for retry.
     ``partial`` holds details read without the badge embed: its values win, and the
     cached entry only fills in what the embed would have supplied.
+    ``refetch`` makes the retry bypass the HTTP caches, which after a failed forced
+    refresh still hold the older responses; a pending one is carried over.
     Call only once the author is known to be allowed, or when ``cached`` was found.
     """
     previous = cached if cached and cached.get("found") else None
@@ -643,6 +650,7 @@ def _keep_previous_altmetric(
             # Makes the revalidation script retry on its next run
             "warning": warning,
             "last_fetched_result": FETCH_RESULT_ERROR,
+            "refetch": refetch or bool(cached and cached.get("refetch")),
         },
         cache_seconds=CACHE_SECONDS_ALTMETRIC_WARNING,
         previous_cached=previous,
@@ -754,16 +762,19 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
             error_reason=reason,
         )
 
+    refetch = force_refresh or bool(cached and cached.get("refetch"))
     try:
-        details = fetch_altmetric_details(doi, force_refresh=force_refresh)
+        details = fetch_altmetric_details(doi, force_refresh=refetch)
     except AltmetricUnavailableError as e:
         logger.warning("Altmetric fetch failed for DOI %s: %s", doi, e)
-        return _keep_previous_altmetric(doi, cached, _ALTMETRIC_UNAVAILABLE_WARNING)
+        return _keep_previous_altmetric(
+            doi, cached, _ALTMETRIC_UNAVAILABLE_WARNING, refetch=refetch
+        )
     if details:
         details_dict = asdict(details)
         if details_dict.pop("embed_failed"):
             return _keep_previous_altmetric(
-                doi, cached, _ALTMETRIC_EMBED_WARNING, partial=details_dict
+                doi, cached, _ALTMETRIC_EMBED_WARNING, partial=details_dict, refetch=refetch
             )
         score = details.score
     else:

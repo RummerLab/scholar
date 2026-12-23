@@ -2,6 +2,7 @@
 
 import importlib
 import io
+import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -252,6 +253,8 @@ EMBED_FAILURES = [
     (200, "_altmetric.embed_callback(null);"),
     (200, "_altmetric.embed_callback([1]);"),
     (301, ""),
+    (200, '_altmetric.embed_callback({"error": "x"});'),
+    (200, "_altmetric.embed_callback({});"),
 ]
 
 
@@ -378,7 +381,11 @@ def test_embed_outcome_does_not_change_the_response_fields(monkeypatch, embed):
 
 @pytest.mark.parametrize(
     "body",
-    ["<html>blocked</html>", "_altmetric.embed_callback(null);"],
+    [
+        "<html>blocked</html>",
+        "_altmetric.embed_callback(null);",
+        '_altmetric.embed_callback({"error": "x"});',
+    ],
 )
 def test_unusable_embed_is_not_replayed_from_the_http_cache(monkeypatch, body):
     _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
@@ -386,6 +393,100 @@ def test_unusable_embed_is_not_replayed_from_the_http_cache(monkeypatch, body):
 
     assert am.fetch_altmetric_details(DOI).cited_by_msm_count is None
     assert am.fetch_altmetric_details(DOI).cited_by_msm_count == 3
+
+
+@pytest.mark.parametrize(
+    "body",
+    ['{"score": 0}', '{"cited_by_posts_count": 0}', '{"readers": {"mendeley": "12"}}'],
+)
+def test_embed_with_only_some_metrics_is_a_success(monkeypatch, body):
+    _seed(OLD_TRACKED, expired=True)
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
+    _embed_replies(monkeypatch, (200, body))
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert result.last_fetched_result == sc.FETCH_RESULT_SUCCESS
+    assert result.details["cited_by_msm_count"] is None
+    assert "warning" not in _entry()
+
+
+REDIRECT = (301, "", "https://www.altmetric.com/details/1")
+OLD_PAGE = TRACKED_PAGE.replace("New title", "Old title")
+OLD_EMBED = EMBED.replace("9", "5")
+
+
+def _expire() -> None:
+    """Age the metrics entry so the next unforced lookup retries it."""
+    path = sc._doi_metrics_cache_file(DOI, "altmetric")
+    entry = {**_entry(), "expires_at": datetime.now().isoformat()}
+    path.write_text(json.dumps(entry), encoding="utf-8")
+
+
+def _prime_http_cache(monkeypatch, *after) -> None:
+    """Fill both HTTP caches through a redirect, then queue the later page replies."""
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, REDIRECT, (200, OLD_PAGE), *after)
+    _embed_replies(monkeypatch, (200, OLD_EMBED), (200, EMBED))
+    assert sc.fetch_altmetric_score(DOI).score == 5
+
+
+def _assert_kept_then_refetched(monkeypatch) -> None:
+    failed = sc.fetch_altmetric_score(DOI, force_refresh=True)
+    assert (failed.score, failed.details["title"]) == (5, "Old title")
+    assert failed.last_fetched_result == sc.FETCH_RESULT_ERROR
+    _expire()
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert (result.score, result.details["title"]) == (9, "New title")
+    assert result.last_fetched_result == sc.FETCH_RESULT_SUCCESS
+    assert "warning" not in _entry()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        [(403, CHALLENGE)],
+        [(503, "")],
+        [requests.Timeout("slow")],
+        [REDIRECT, (503, "")],
+        [REDIRECT, requests.ConnectionError("reset")],
+        [REDIRECT, (200, CHALLENGE)],
+    ],
+)
+def test_retry_after_failed_forced_refresh_refetches_the_page(monkeypatch, failure):
+    _prime_http_cache(monkeypatch, *failure, REDIRECT, (200, TRACKED_PAGE))
+
+    _assert_kept_then_refetched(monkeypatch)
+
+
+@pytest.mark.parametrize("failure", [(503, ""), requests.Timeout("slow")])
+def test_retry_after_failed_forced_refresh_refetches_the_embed(monkeypatch, failure):
+    _prime_http_cache(monkeypatch, REDIRECT, (200, OLD_PAGE), REDIRECT, (200, TRACKED_PAGE))
+    _embed_replies(monkeypatch, (200, OLD_EMBED), failure, (200, EMBED))
+    am.fetch_altmetric_details(DOI)  # the replacement session needs priming too
+
+    _assert_kept_then_refetched(monkeypatch)
+
+
+def test_refetch_survives_further_failures(monkeypatch):
+    _prime_http_cache(monkeypatch, (503, ""), (503, ""), REDIRECT, (200, TRACKED_PAGE))
+    sc.fetch_altmetric_score(DOI, force_refresh=True)
+    _expire()
+
+    def unavailable(*_a, **_k):
+        raise sc.CrossrefUnavailableError("down")
+
+    monkeypatch.setattr(sc, "get_crossref_metadata_cached", unavailable)
+    sc.fetch_altmetric_score(DOI)
+    _expire()
+    _allowed_author(monkeypatch)
+    sc.fetch_altmetric_score(DOI)  # the second 503
+    _expire()
+
+    assert sc.fetch_altmetric_score(DOI).details["title"] == "New title"
 
 
 class _ProxySession:
