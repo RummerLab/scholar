@@ -10,7 +10,7 @@ import requests_cache
 from src import crossref as cr
 
 GOOD_WORK = {"status": "ok", "message": {"DOI": "10.1000/x"}}
-GOOD_SEARCH = {"status": "ok", "message": {"items": [{"DOI": "10.1000/x"}]}}
+GOOD_SEARCH = {"status": "ok", "message": {"items": [{"DOI": "10.1000/x", "title": ["A title"]}]}}
 HTML = b"<html><body>Down for maintenance</body></html>"
 BAD_BODIES = [
     HTML,

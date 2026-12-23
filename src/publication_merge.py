@@ -1,17 +1,17 @@
 """Match a fresh Scholar listing against previously stored records."""
 
 import copy
-import re
 from collections import Counter
 from typing import Any
+
+from .doi_utils import title_key
 
 # Listing values that fill() does not refresh, so they are copied onto stored records.
 _LISTING_FIELDS = ("author_pub_id", "num_citations", "cites_id", "citedby_url", "public_access")
 
 
 def _title_key(pub: dict[str, Any]) -> str:
-    title = str((pub.get("bib") or {}).get("title") or "")
-    return " ".join(re.sub(r"\W+", " ", title.casefold()).split())
+    return title_key(str((pub.get("bib") or {}).get("title") or ""))
 
 
 def unique_publications(pubs: Any) -> list[dict[str, Any]]:
