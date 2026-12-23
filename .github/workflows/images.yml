@@ -83,6 +83,9 @@ jobs:
           '
           docker run --rm --network none --entrypoint sh "$IMAGE-cron:$TAG" -ec '
           test -x /usr/sbin/cron
+          cd /app
+          python -c "import main, src.scholar_fetcher"
+          python -c "import runpy, sys; sys.path.insert(0, \"scripts\"); runpy.run_path(\"scripts/revalidate_doi_metrics.py\")"
           crontab -u app_user -l | grep "main.py ynWS968AAAAJ"
           crontab -u app_user -l | grep "scripts/revalidate_doi_metrics.py"
           '
