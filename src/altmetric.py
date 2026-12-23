@@ -57,6 +57,10 @@ ALT_DETAILS_BASE = "https://www.altmetric.com/details/doi"
 _logged_failures: set[str] = set()
 
 
+class AltmetricUnavailableError(Exception):
+    """The details page could not be read; says nothing about whether the DOI is tracked."""
+
+
 def _get_with_proxy_retries(
     session: requests.Session,
     url: str,
@@ -228,14 +232,8 @@ def _parse_score_panel(soup: BeautifulSoup) -> dict:
     return out
 
 
-def fetch_altmetric_details(doi: str) -> ScrapedAltmetricDetails | None:
-    """
-    Fetch and parse Altmetric details for a DOI.
-
-    Fetches the public Altmetric details page and parses bibliographic fields
-    plus metrics (score from badge URL, mention counts, Mendeley) from the HTML.
-    """
-    doi = normalize_doi(doi)
+def _parse_details_page(doi: str, resp: requests.Response) -> ScrapedAltmetricDetails | None:
+    """Parse a details page; None when it holds no publication metadata."""
     title: str | None = None
     link_href: str | None = None
     journal: str | None = None
@@ -243,118 +241,82 @@ def fetch_altmetric_details(doi: str) -> ScrapedAltmetricDetails | None:
     authors: list[str] | None = None
     year: int | None = None
     altmetric_id: str | None = None
-    panel: dict | None = None
 
-    # Altmetric expects the DOI slash unencoded; quote(doi, safe="/") preserves it
-    encoded_doi = quote(doi, safe="/")
-    details_url = f"{ALT_DETAILS_BASE}/{encoded_doi}"
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "text/html",
-    }
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-    try:
-        resp = _get_with_proxy_retries(
-            _altmetric_session,
-            details_url,
-            headers=headers,
-            timeout=30,
-            allow_redirects=True,
-        )
-        if resp.ok:
-            soup = BeautifulSoup(resp.text, "html.parser")
+    header = soup.select_one(".document-header h1")
+    if header:
+        title = header.get_text(strip=True) or None
+        link_el = header.find("a")
+        if link_el and link_el.get("href"):
+            link_href = link_el["href"]
 
-            header = soup.select_one(".document-header h1")
-            if header:
-                title = header.get_text(strip=True) or None
-                link_el = header.find("a")
-                if link_el and link_el.get("href"):
-                    link_href = link_el["href"]
+    for row in soup.select(".document-details-table tr"):
+        th = row.find("th")
+        td = row.find("td")
+        if not th or not td:
+            continue
+        heading = th.get_text(strip=True)
+        content_el = td.select_one(".content-wrapper")
+        content = content_el.get_text(strip=True) if content_el else td.get_text(strip=True)
 
-            for row in soup.select(".document-details-table tr"):
-                th = row.find("th")
-                td = row.find("td")
-                if not th or not td:
-                    continue
-                heading = th.get_text(strip=True)
-                content_el = td.select_one(".content-wrapper")
-                content = content_el.get_text(strip=True) if content_el else td.get_text(strip=True)
+        if heading == "Published in":
+            published_text = content or None
+            if content:
+                parts = content.split(",")
+                journal = parts[0].strip() if parts else None
+                year_match = re.search(r"(\d{4})", content)
+                if year_match:
+                    year = _coerce_int(year_match.group(1))
 
-                if heading == "Published in":
-                    published_text = content or None
-                    if content:
-                        parts = content.split(",")
-                        journal = parts[0].strip() if parts else None
-                        year_match = re.search(r"(\d{4})", content)
-                        if year_match:
-                            year = _coerce_int(year_match.group(1))
+        if heading == "Authors":
+            author_text = re.sub(r"\s+", " ", content)
+            authors = [a.strip() for a in author_text.split(",") if a.strip()]
 
-                if heading == "Authors":
-                    author_text = re.sub(r"\s+", " ", content)
-                    authors = [a.strip() for a in author_text.split(",") if a.strip()]
+    if not year:
+        tagline = soup.select_one(".document-header .tagline")
+        if tagline:
+            tag_text = tagline.get_text()
+            year_match = re.search(r"(\d{4})", tag_text)
+            if year_match:
+                year = _coerce_int(year_match.group(1))
 
-            if not year:
-                tagline = soup.select_one(".document-header .tagline")
-                if tagline:
-                    tag_text = tagline.get_text()
-                    year_match = re.search(r"(\d{4})", tag_text)
-                    if year_match:
-                        year = _coerce_int(year_match.group(1))
-
-            canonical = soup.select_one('link[rel="canonical"]')
-            if canonical and canonical.get("href"):
-                match = re.search(r"details/(\d+)", canonical["href"])
-                if match:
-                    altmetric_id = match.group(1)
-            if not altmetric_id:
-                # Altmetric redirects /details/doi/{doi} -> /details/{altmetric_id}; use final URL
-                match = re.search(r"details/(\d+)(?:\?|$)", resp.url)
-                if match:
-                    altmetric_id = match.group(1)
-            panel = _parse_score_panel(soup)
-            if altmetric_id:
-                embed_data = _fetch_altmetric_embed(altmetric_id)
-                if embed_data:
-                    p = panel or {}
-                    p["score"] = (
-                        embed_data.score if embed_data.score is not None else p.get("score")
-                    )
-                    p["cited_by_posts_count"] = embed_data.cited_by_posts_count
-                    p["cited_by_accounts_count"] = embed_data.cited_by_accounts_count
-                    p["cited_by_msm_count"] = embed_data.cited_by_msm_count
-                    p["cited_by_bluesky_count"] = (
-                        embed_data.cited_by_bluesky_count
-                        if embed_data.cited_by_bluesky_count is not None
-                        else p.get("cited_by_bluesky_count")
-                    )
-                    p["cited_by_tweeters_count"] = (
-                        embed_data.cited_by_tweeters_count
-                        if embed_data.cited_by_tweeters_count is not None
-                        else p.get("cited_by_tweeters_count")
-                    )
-                    p["cited_by_peer_review_sites_count"] = (
-                        embed_data.cited_by_peer_review_sites_count
-                    )
-                    if embed_data.readers and isinstance(embed_data.readers, dict):
-                        mendeley = _coerce_int(embed_data.readers.get("mendeley"))
-                        p["mendeley_readers"] = (
-                            mendeley if mendeley is not None else p.get("mendeley_readers")
-                        )
-                    panel = p
-        else:
-            if doi not in _logged_failures:
-                print_warn(
-                    f"Altmetric details page fetch failed ({resp.status_code}) for DOI {doi}"
+    canonical = soup.select_one('link[rel="canonical"]')
+    if canonical and canonical.get("href"):
+        match = re.search(r"details/(\d+)", canonical["href"])
+        if match:
+            altmetric_id = match.group(1)
+    if not altmetric_id:
+        # Altmetric redirects /details/doi/{doi} -> /details/{altmetric_id}; use final URL
+        match = re.search(r"details/(\d+)(?:\?|$)", resp.url)
+        if match:
+            altmetric_id = match.group(1)
+    panel = _parse_score_panel(soup)
+    if altmetric_id:
+        embed_data = _fetch_altmetric_embed(altmetric_id)
+        if embed_data:
+            p = panel or {}
+            p["score"] = embed_data.score if embed_data.score is not None else p.get("score")
+            p["cited_by_posts_count"] = embed_data.cited_by_posts_count
+            p["cited_by_accounts_count"] = embed_data.cited_by_accounts_count
+            p["cited_by_msm_count"] = embed_data.cited_by_msm_count
+            p["cited_by_bluesky_count"] = (
+                embed_data.cited_by_bluesky_count
+                if embed_data.cited_by_bluesky_count is not None
+                else p.get("cited_by_bluesky_count")
+            )
+            p["cited_by_tweeters_count"] = (
+                embed_data.cited_by_tweeters_count
+                if embed_data.cited_by_tweeters_count is not None
+                else p.get("cited_by_tweeters_count")
+            )
+            p["cited_by_peer_review_sites_count"] = embed_data.cited_by_peer_review_sites_count
+            if embed_data.readers and isinstance(embed_data.readers, dict):
+                mendeley = _coerce_int(embed_data.readers.get("mendeley"))
+                p["mendeley_readers"] = (
+                    mendeley if mendeley is not None else p.get("mendeley_readers")
                 )
-                _logged_failures.add(doi)
-    except requests.RequestException as e:
-        if doi not in _logged_failures:
-            print_warn(f"Failed to scrape Altmetric details for DOI {doi}: {e}")
-            _logged_failures.add(doi)
-    except Exception as e:
-        if doi not in _logged_failures:
-            print_warn(f"Altmetric parse error for DOI {doi}: {e}")
-            _logged_failures.add(doi)
+            panel = p
 
     if not title and not journal and not authors and year is None:
         return None
@@ -378,3 +340,53 @@ def fetch_altmetric_details(doi: str) -> ScrapedAltmetricDetails | None:
         mendeley_readers=p.get("mendeley_readers"),
         altmetric_id=altmetric_id,
     )
+
+
+def _evict_from_http_cache(resp: requests.Response) -> None:
+    """Drop an unusable page so a retry asks Altmetric again instead of replaying it."""
+    # After a redirect the final page is cached under the first request too
+    _altmetric_session.cache.delete(requests=[r.request for r in (*resp.history, resp)])
+
+
+def fetch_altmetric_details(doi: str) -> ScrapedAltmetricDetails | None:
+    """
+    Fetch and parse Altmetric details for a DOI.
+
+    Fetches the public Altmetric details page and parses bibliographic fields
+    plus metrics (score from badge URL, mention counts, Mendeley) from the HTML.
+    Returns None only if Altmetric does not track the DOI (404 or 410). Raises
+    AltmetricUnavailableError for anything else, so callers keep cached data.
+    """
+    doi = normalize_doi(doi)
+    # Altmetric expects the DOI slash unencoded; quote(doi, safe="/") preserves it
+    encoded_doi = quote(doi, safe="/")
+    details_url = f"{ALT_DETAILS_BASE}/{encoded_doi}"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html",
+    }
+
+    try:
+        resp = _get_with_proxy_retries(
+            _altmetric_session,
+            details_url,
+            headers=headers,
+            timeout=30,
+            allow_redirects=True,
+        )
+    except requests.RequestException as e:
+        raise AltmetricUnavailableError(f"request failed: {e}") from e
+    if not resp.ok:
+        if resp.status_code in (404, 410):
+            return None
+        raise AltmetricUnavailableError(f"HTTP {resp.status_code}")
+
+    try:
+        details = _parse_details_page(doi, resp)
+    except Exception as e:
+        _evict_from_http_cache(resp)
+        raise AltmetricUnavailableError(f"parse error: {e}") from e
+    if details is None:
+        _evict_from_http_cache(resp)  # e.g. a challenge page or changed markup
+        raise AltmetricUnavailableError("page has no publication metadata")
+    return details
