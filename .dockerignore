@@ -29,7 +29,6 @@ scholar/
 
 # Logs / temp
 *.log
-src/logs/
 
 # Env & secrets (mounted at runtime)
 .env
