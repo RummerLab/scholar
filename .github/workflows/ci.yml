@@ -33,6 +33,9 @@ jobs:
       - name: Install lint dependencies
         run: pip install --require-hashes -r requirements-dev.lock
 
+      - name: Check the locks satisfy the requirements
+        run: python scripts/dependency_release.py check
+
       - name: Lint
         run: ruff check .
 
