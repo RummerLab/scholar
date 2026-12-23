@@ -9,7 +9,7 @@ Google Scholar scraper and Flask API (`RummerLab/scholar`). Runtime deps: `requi
 ## Setup commands
 
 ```bash
-python -m venv scholar
+python3.15 -m venv scholar   # Windows: py -3.15 -m venv scholar
 # Windows: scholar\Scripts\activate
 source scholar/bin/activate
 pip install -r requirements.txt
@@ -51,7 +51,7 @@ python -m tests.smoke_cron --image scholar-cron:smoke
 
 Add or update tests for code you change. Fix failures before finishing.
 
-API contracts use synthetic data for Rummer, Wu, and Bergseth in `tests/api_support.py`. Those contracts protect RummerLab and Nicholas-Wu-Lab website consumers of this API. When changing `/scholar/...`, `/altmetric/...`, `/google-citations/...`, or `/crossref/...` response shapes, update the fixtures and shared `assert_website_*` helpers in `tests/api_support.py` so unit tests and `smoke_web` stay aligned—do not thin fixtures below fields those sites read. Keep production smoke tests independent of secrets and upstream services (no live `api.rummerlab.com` checks in CI). CI checks Python 3.10 (oldest supported), 3.12 and 3.15 (Docker runtime; keep the `ci.yml` matrix in step with `base/Dockerfile`), plus both container architectures through `images.yml`. Use the manual `Release` workflow against a stable `vMAJOR.MINOR.PATCH` tag to run the full checks before publishing GHCR images and a GitHub release; branch rules should require the `Release checks` status. Only tested releases advance the `latest` image tags used by Watchtower.
+API contracts use synthetic data for Rummer, Wu, and Bergseth in `tests/api_support.py`. Those contracts protect RummerLab and Nicholas-Wu-Lab website consumers of this API. When changing `/scholar/...`, `/altmetric/...`, `/google-citations/...`, or `/crossref/...` response shapes, update the fixtures and shared `assert_website_*` helpers in `tests/api_support.py` so unit tests and `smoke_web` stay aligned—do not thin fixtures below fields those sites read. Keep production smoke tests independent of secrets and upstream services (no live `api.rummerlab.com` checks in CI). Only Python 3.15 is supported. CI checks it (keep the `ci.yml` matrix in step with `base/Dockerfile` and `.github/dependency-policy.json`), plus both container architectures through `images.yml`. Use the manual `Release` workflow against a stable `vMAJOR.MINOR.PATCH` tag to run the full checks before publishing GHCR images and a GitHub release; branch rules should require the `Release checks` status. Only tested releases advance the `latest` image tags used by Watchtower.
 
 ## Code quality
 
