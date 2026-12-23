@@ -2,7 +2,11 @@
 
 import pytest
 
-from src.altmetric import ScrapedAltmetricDetails, fetch_altmetric_details
+from src.altmetric import (
+    AltmetricUnavailableError,
+    ScrapedAltmetricDetails,
+    fetch_altmetric_details,
+)
 
 
 @pytest.mark.integration
@@ -18,6 +22,9 @@ def test_fetch_altmetric_details_returns_result():
 
 @pytest.mark.integration
 def test_fetch_altmetric_details_invalid_doi():
-    """Invalid or non-existent DOI returns None."""
-    result = fetch_altmetric_details("10.9999/nonexistent-doi-xyz")
+    """A non-existent DOI is untracked, unless Altmetric refuses the request."""
+    try:
+        result = fetch_altmetric_details("10.9999/nonexistent-doi-xyz")
+    except AltmetricUnavailableError as e:
+        pytest.skip(f"Altmetric unavailable: {e}")
     assert result is None
