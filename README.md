@@ -347,9 +347,11 @@ and `/humans.txt`.
 | `/scholar/<id>` | GET | Get scholar data by ID (e.g. `/scholar/ynWS968AAAAJ`) |
 | `/scholar/<id>/gscholar` | GET | Profile and citation totals without publications; `?include_publications=1` includes them |
 | `/scholar/<id>/publications` | GET | Publications page; `?limit=50&offset=0` (maximum limit 200) |
-| `/altmetric/<doi>` | GET | Altmetric score for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu |
-| `/google-citations/<doi>` | GET | Google Scholar citation count for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu |
-| `/crossref/<doi>` | GET | Crossref works API data for a DOI (cached 1 month). 404 if not found |
+| `/altmetric/<doi>` | GET | Altmetric score for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu, 503 if that cannot be checked |
+| `/google-citations/<doi>` | GET | Google Scholar citation count for a DOI (cached 2 weeks). 401 if not Rummer/Bergseth/Wu, 503 if that cannot be checked |
+| `/crossref/<doi>` | GET | Crossref works API data for a DOI (cached 1 month). 404 if not found, 503 if Crossref is unavailable |
+
+A 503 means an upstream outage stopped the lookup and nothing is cached, so it says nothing about the publication; its `Retry-After` header gives the seconds to wait (300), and it is sent with `Cache-Control: no-store`. 401 and 404 are kept for definite answers.
 
 Clients may cache a DOI response for 1 day, or for 5 minutes when `last_fetched_result` is `error` or `blocked`.
 

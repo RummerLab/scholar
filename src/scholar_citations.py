@@ -2,8 +2,8 @@
 DOI metrics: Altmetric score and Google Scholar citations.
 
 Fetches and caches results for two weeks. Uses Crossref first to verify that
-Rummer, Bergseth, or Wu are authors; returns 401 if not. No page-content
-author check after fetching.
+Rummer, Bergseth, or Wu are authors; the API answers 401 if not, or 503 if that
+could not be checked. No page-content author check after fetching.
 """
 
 import json
@@ -61,6 +61,8 @@ CACHE_SECONDS_BLOCKED_OR_WARNING = 24 * 60 * 60  # 1 day when Scholar blocked or
 # Half the daily revalidation interval, so the cron's own warnings expire before its next run
 CACHE_SECONDS_ALTMETRIC_WARNING = 12 * 60 * 60
 CACHE_SECONDS_CROSSREF = 30 * 24 * 60 * 60  # 1 month for Crossref API endpoint
+# An outage with no data to serve is remembered only long enough to absorb a burst
+CACHE_SECONDS_UNAVAILABLE = 5 * 60
 
 # Result of last fetch; stored in cache for debugging and revalidation
 FETCH_RESULT_SUCCESS = "success"
@@ -1115,6 +1117,8 @@ def fetch_crossref_for_api(
             )
 
     if raw is None:
+        if result_code == FETCH_RESULT_ERROR:
+            cache_seconds = CACHE_SECONDS_UNAVAILABLE
         reason = "Crossref API error or DOI not found"
         fetched_at = _write_cache(
             doi,

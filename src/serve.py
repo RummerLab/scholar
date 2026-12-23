@@ -16,6 +16,8 @@ import src.cache_config  # noqa: F401 - configure HTTP cache before requests
 from .doi_utils import normalize_doi
 from .path_safety import safe_path_under
 from .scholar_citations import (
+    CACHE_SECONDS_UNAVAILABLE,
+    FETCH_RESULT_ERROR,
     fetch_altmetric_score,
     fetch_crossref_for_api,
     fetch_google_scholar_citations,
@@ -301,7 +303,8 @@ def _doi_response(
 ):
     """
     Answer a DOI route: validate the DOI, look it up and apply the cache headers.
-    ``payload`` builds the route's own fields of a successful body.
+    ``payload`` builds the route's own fields of a successful body. A lookup that found
+    nothing because of an outage answers 503 instead of ``failure_status``.
     """
     normalized_doi, err = _validate_doi_for_api(doi)
     if err:
@@ -314,13 +317,19 @@ def _doi_response(
         budget=TimeBudget(DOI_REQUEST_BUDGET_SECONDS),
     )
     if not result.found:
-        log_failure(result)
-        body = {"error": failure_error}
+        unavailable = result.last_fetched_result == FETCH_RESULT_ERROR
+        if unavailable:
+            logger.warning("Returning 503 for DOI %s: %s", result.doi, result.error_reason)
+        else:
+            log_failure(result)
+        body = {"error": _UNAVAILABLE_ERROR if unavailable else failure_error}
         if result.error_reason:
             body["reason"] = result.error_reason
         resp = jsonify({**body, **_fetch_history(result)})
         resp.headers["Cache-Control"] = "no-store"
-        return resp, failure_status
+        if unavailable:
+            resp.headers["Retry-After"] = str(CACHE_SECONDS_UNAVAILABLE)
+        return resp, 503 if unavailable else failure_status
     headers = _doi_cache_headers(result.last_fetch or "", result.doi, result.last_fetched_result)
     if parse_etags(request.headers.get("If-None-Match")).contains_weak(headers["ETag"].strip('"')):
         resp = make_response("", 304)
@@ -336,6 +345,7 @@ def _doi_response(
 
 
 _NOT_ALLOWED_ERROR = "Publication not found or author not in allowlist"
+_UNAVAILABLE_ERROR = "Lookup temporarily unavailable; try again later"
 
 
 @app.route("/altmetric/<path:doi>", methods=["GET"])
@@ -343,7 +353,8 @@ def get_altmetric(doi: str):
     """
     Fetch Altmetric data for a DOI. Cached for 2 weeks.
     Returns full Altmetric data (score, title, authors, counts, etc.).
-    Returns 401 if Crossref does not list Rummer, Bergseth, or Wu.
+    Returns 401 if Crossref does not list Rummer, Bergseth, or Wu, or 503 if Crossref
+    is unavailable and nothing is cached.
     Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
     """
     return _doi_response(
@@ -363,7 +374,8 @@ def get_altmetric(doi: str):
 def get_google_citations(doi: str):
     """
     Fetch Google Scholar citation count for a DOI. Cached for 2 weeks.
-    Returns 401 if Crossref does not list Rummer, Bergseth, or Wu.
+    Returns 401 if Crossref does not list Rummer, Bergseth, or Wu, or 503 if Crossref
+    is unavailable and nothing is cached.
     Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
     """
     return _doi_response(
@@ -383,7 +395,8 @@ def get_google_citations(doi: str):
 def get_crossref(doi: str):
     """
     Fetch Crossref works API data for a DOI. Cached for 1 month.
-    Returns the full Crossref API response (status, message-type, message).
+    Returns the full Crossref API response (status, message-type, message), 404 if
+    Crossref does not have the DOI, or 503 if it is unavailable and nothing is cached.
     Query param ?refresh=1 forces a fresh fetch only when ALLOW_REFRESH=1.
     """
     return _doi_response(
