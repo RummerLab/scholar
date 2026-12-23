@@ -16,7 +16,7 @@ from scholarly import _navigator as scholarly_navigator
 
 import main
 from src import doi as doi_module
-from src import doi_resolver, journal_impact_factor, scholar_fetcher, serve
+from src import crossref_details, doi_resolver, journal_impact_factor, scholar_fetcher, serve
 from src.config import Config
 from src.doi_resolver import resolve_doi_for_publication
 from src.excluded_dois import EXCLUDED_FILENAME, add_exclusions, load_exclusions
@@ -410,7 +410,7 @@ def test_record_that_cannot_be_processed_does_not_crash_the_run(pipeline, monkey
         return authors
 
     standardise.calls = []
-    monkeypatch.setattr(main, "standardise_authors", standardise)
+    monkeypatch.setattr(crossref_details, "standardise_authors", standardise)
     assert pipeline.run() == 0
     assert len(pipeline.load()["publications"]) == 3
 

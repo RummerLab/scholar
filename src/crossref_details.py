@@ -11,11 +11,13 @@ from typing import Any
 from .crossref import (
     CrossrefUnavailableError,
     find_work_by_title,
+    get_crossref_works_response,
     is_recent_miss,
     work_title_matches,
 )
 from .doi_utils import normalize_doi, plain_title, title_key
 from .publication_merge import with_listing_fields
+from .standardise import format_name, standardise_authors
 
 # Stop asking after this many failures in a row, so an outage does not take hours
 MAX_CONSECUTIVE_FAILURES = 5
@@ -145,6 +147,31 @@ def _author_string(authors: list[dict[str, Any]]) -> str:
     return " and ".join(names)
 
 
+def _standardised_names(authors: list[dict[str, Any]]) -> str:
+    """From Crossref's separate names: "Ingrid Van Putten" alone would split wrongly."""
+    return ", ".join(
+        format_name(_clean(author.get("family")), _clean(author.get("given")))
+        if author.get("family")
+        else _clean(author.get("name"))
+        for author in authors
+    )
+
+
+def set_standardised_authors(record: dict[str, Any]) -> None:
+    """Derive ``bib.authors_standardised``, unless it was built from Crossref's parts."""
+    bib = record["bib"]
+    if record.get("authors_source") != "crossref" or not bib.get("authors_standardised"):
+        bib["authors_standardised"] = standardise_authors(bib.get("author", ""))
+
+
+def _set_names_from_work(record: dict[str, Any], work: dict[str, Any]) -> None:
+    """Only if the record's authors are this work's, in this order."""
+    authors = work.get("author") or []
+    if authors and record["bib"].get("author") == _author_string(authors):
+        record["bib"]["authors_standardised"] = _standardised_names(authors)
+        record["authors_source"] = "crossref"
+
+
 def _bib_from_work(work: dict[str, Any]) -> dict[str, str]:
     kind = work.get("type")
     container = _clean(work.get("container-title"))
@@ -238,8 +265,26 @@ class CrossrefFallback:
 
         has_details = bool(record.setdefault("bib", {}).get("author"))
         if has_details and record.get("doi"):
+            self._correct_names(record)
             return record, True
         return record, self._look_up(listed, record, has_details)
+
+    def _correct_names(self, record: dict[str, Any]) -> None:
+        """For records completed before the names were built from Crossref's parts."""
+        if (
+            record.get("details_source") != "crossref"
+            or record.get("filled")  # the authors are from Scholar
+            or record.get("authors_source")
+            or self._failures_in_a_row >= MAX_CONSECUTIVE_FAILURES
+        ):
+            return
+        try:
+            response = get_crossref_works_response(record["doi"])
+        except CrossrefUnavailableError:
+            self._failures_in_a_row += 1
+            return
+        self._failures_in_a_row = 0
+        _set_names_from_work(record, (response or {}).get("message") or {})
 
     def _look_up(self, listed: dict[str, Any], record: dict[str, Any], has_details: bool) -> bool:
         """Fill ``record`` from Crossref. False if it has no details and could not ask."""
@@ -301,3 +346,5 @@ def _fill_gaps(record: dict[str, Any], work: dict[str, Any]) -> None:
     record["pub_url"] = record.get("pub_url") or _publication_url(work)
     if added:
         record["details_source"] = "crossref"
+    if "author" in added:
+        _set_names_from_work(record, work)

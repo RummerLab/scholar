@@ -12,7 +12,12 @@ import src.cache_config  # noqa: F401 - configure HTTP cache before any requests
 from src import journal_impact_factor
 from src.checkpoint import Checkpoint
 from src.config import Config
-from src.crossref_details import CrossrefFallback, is_conference_venue, merge_stored
+from src.crossref_details import (
+    CrossrefFallback,
+    is_conference_venue,
+    merge_stored,
+    set_standardised_authors,
+)
 from src.doi_resolver import resolve_doi_for_publication
 from src.excluded_dois import drop_excluded, load_exclusions
 from src.logging_config import setup_logging
@@ -25,7 +30,6 @@ from src.publication_merge import (
 )
 from src.scholar_block import ScholarBlockedError
 from src.scholar_fetcher import fetch_profile, fill_coauthor, fill_publication
-from src.standardise import standardise_authors
 from src.time_limit import TimeLimitExceeded, time_limit
 
 log = logging.getLogger(__name__)
@@ -43,7 +47,7 @@ def _journal_name(bib: dict) -> str:
 def _enrich_publication(pub: dict, author_name: str, previous_pub: dict | None) -> dict:
     """Add standardised authors and DOI fields to a freshly filled publication."""
     bib = pub.setdefault("bib", {})
-    bib["authors_standardised"] = standardise_authors(bib.get("author", ""))
+    set_standardised_authors(pub)
 
     if is_conference_venue(_journal_name(bib)):
         pub.update(dict.fromkeys(_DOI_FIELDS, ""))
@@ -79,8 +83,8 @@ def _blocked_publication(
     else:
         # Not _enrich_publication: without a DOI it would search Google for one
         record = {**dict.fromkeys(_DOI_FIELDS, ""), **record}
-        if author := record["bib"].get("author"):
-            record["bib"]["authors_standardised"] = standardise_authors(author)
+        if record["bib"].get("author"):
+            set_standardised_authors(record)
     return record, complete
 
 

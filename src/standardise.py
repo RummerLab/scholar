@@ -46,6 +46,15 @@ def initialize(fullname: str | None) -> str:
     return f"{surname}, " + " ".join(f"{initial}." for initial in initials)
 
 
+def format_name(family: str, given: str) -> str:
+    """One name as "Surname, I. I." when family and given names are already separate."""
+    if family.isupper() or family.islower():
+        family = family.title()
+    mixed_case = any(char.islower() for char in f"{given} {family}")
+    initials = [i for word in given.split() for i in _initials_of(word, mixed_case)]
+    return f"{family}, {' '.join(f'{i}.' for i in initials)}".rstrip(", ")
+
+
 def standardise_authors(authors: str | None) -> str:
     """Format a Scholar author list, whose names are separated by " and "."""
     if authors is None:
