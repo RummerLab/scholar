@@ -257,15 +257,16 @@ def _authors_contain_allowed(
 def _may_record_an_outage(data: dict, prefix: str) -> bool:
     """
     True for a "nothing found" entry that may only mean Crossref was unreachable.
-    v1.2.31 kept a failed ``/crossref`` request as an error for 30 days, and an outage on
-    the other routes as a ``not_found`` rejection, without ``crossref_checked``, for 14.
+    v1.2.31 kept a failed ``/crossref`` request for 30 days, as an error or, for a
+    non-OK body, as ``not_found``, and an outage on the other routes as a ``not_found`` rejection, without ``crossref_checked``, for 14.
     """
     if data.get("found") is not False:
         return False
     result = data.get("last_fetched_result")
     if prefix != "crossref":
         return result == FETCH_RESULT_NOT_FOUND and not data.get("crossref_checked")
-    if result != FETCH_RESULT_ERROR:
+    non_ok_body = data.get("error_reason") == "Crossref API returned no data or non-OK status"
+    if result != FETCH_RESULT_ERROR and not non_ok_body:
         return False
     fetched = _parse_cache_datetime(data.get("fetched_at"))
     if fetched is None:

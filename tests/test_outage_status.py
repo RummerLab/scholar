@@ -168,3 +168,19 @@ def test_v1_2_31_rejection_is_not_repeated_during_an_outage(monkeypatch, route, 
     _crossref(monkeypatch, CrossrefUnavailableError("down"))
 
     assert _get(route).status_code == 503
+
+
+@pytest.mark.parametrize(("route", "prefix"), [("altmetric",) * 2, ("google-citations", "scholar")])
+def test_v1_2_31_non_ok_body_entry_is_not_trusted(monkeypatch, route, prefix):
+    _v1_2_31_entry(
+        "crossref",
+        data=None,
+        error_reason="Crossref API returned no data or non-OK status",
+        last_fetched_result="not_found",
+    )
+    _v1_2_31_rejection(prefix)
+    calls = _count_crossref(monkeypatch, None)
+
+    Clock.current += timedelta(minutes=6)
+    assert _get(route).status_code == 401
+    assert len(calls) == 1
