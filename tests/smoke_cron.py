@@ -1,20 +1,19 @@
 """Run scheduled jobs in the built cron image: python -m tests.smoke_cron --image IMAGE.
 
 Requires Docker. Starts the image with its own command, so Debian cron itself
-runs the jobs, without external networking. Only the times in the installed
-crontab are changed, so that the jobs fire within a couple of minutes.
+runs the real scripts, without external networking. Only the times in the
+installed crontab are changed, so that the jobs fire within a couple of minutes.
 """
 
 import argparse
 import json
 import subprocess
 import time
-from datetime import datetime
 from pathlib import Path
 
 from tests.api_support import SCHOLARS
 
-STUB = Path(__file__).parent / "cron_smoke" / "main.py"
+PROBE_DIR = Path(__file__).resolve().parent / "cron_smoke"
 SECRET = "fake-s3cret"
 ENV = {
     "SOCKS5_PROXIES": f"host1:1080|user 1|{SECRET} \"q\" 'q' ; * @ % $HOME `id`\nhost2:1080|u2|p=2",
@@ -45,10 +44,10 @@ def wait_for_logs(container: str, *expected: str, timeout: int = 200) -> str:
         time.sleep(5)
 
 
-def check_real_jobs(container: str) -> None:
-    """Run the shipped code; fresh data means the scrape needs no network."""
+def check_scheduled_jobs(container: str) -> None:
+    """Let cron fire both jobs; fresh data means the scrape needs no network."""
     for scholar_id, _, _ in SCHOLARS:
-        seed = json.dumps({"last_fetched": datetime.now().isoformat(), "publications": []})
+        # Timestamped inside the container, so that its clock decides freshness.
         docker(
             "exec",
             "--user",
@@ -56,29 +55,10 @@ def check_real_jobs(container: str) -> None:
             container,
             "sh",
             "-c",
-            'printf %s "$1" > "scholar_data/$2.json"',
+            'printf \'{"last_fetched": "%s"}\' "$(date +%Y-%m-%dT%H:%M:%S)" > "scholar_data/$1.json"',
             "sh",
-            seed,
             scholar_id,
         )
-    job = ["exec", container, "/usr/local/bin/python", "-I", "/usr/local/lib/scholar/cron_job.py"]
-    output = docker(*job, "revalidate")
-    assert "Revalidation complete" in output, output
-    # main.py cannot be imported until issue 150 is fixed, so only require that
-    # every scholar is attempted. Then require exit 0 and "Data is fresh".
-    output = docker(*job, "scrape", check=False)
-    for scholar_id, _, _ in SCHOLARS:
-        assert f"starting main.py {scholar_id}" in output, output
-
-
-def check_scheduled_jobs(container: str) -> None:
-    """Let cron fire both jobs with stubs that report what they were given."""
-    docker("cp", str(STUB), f"{container}:/app/main.py")
-    docker(
-        "cp",
-        str(STUB.parent / "revalidate.py"),
-        f"{container}:/app/scripts/revalidate_doi_metrics.py",
-    )
     # Root-owned leftovers, as from a manual `docker exec`, must not block a job.
     docker("exec", container, "touch", "scholar_data/smoke.txt", "cache/smoke.txt")
     docker("exec", container, "sed", "-i", r"s/^0 [0-9]* /* * /", "/etc/cron.d/scholar_cron")
@@ -90,6 +70,7 @@ def check_scheduled_jobs(container: str) -> None:
         "finished main.py cXDRggIAAAAJ",
         "finished scripts/revalidate_doi_metrics.py",
     )
+    assert logs.count("Data is fresh") >= 2, "main.py did not run to completion"
     assert SECRET not in logs, "An environment value reached the logs"
     reports = [
         json.loads(bytes.fromhex(line.removeprefix("SMOKE ")))
@@ -97,7 +78,8 @@ def check_scheduled_jobs(container: str) -> None:
         if line.startswith("SMOKE ")
     ]
     expected_env = ENV | {"PLAYWRIGHT_BROWSERS_PATH": "/ms-playwright", "HOME": "/home/app_user"}
-    assert {r["job"] for r in reports} == {s[0] for s in SCHOLARS} | {"revalidate"}
+    expected_jobs = {f"main.py {s[0]}" for s in SCHOLARS} | {"scripts/revalidate_doi_metrics.py"}
+    assert {" ".join(r["job"]) for r in reports} == expected_jobs
     for report in reports:
         assert report["user"] == "app_user", report["user"]
         assert report["cwd"] == "/app", report["cwd"]
@@ -110,7 +92,10 @@ def main() -> None:
     parser.add_argument("--image", required=True)
     image = parser.parse_args().image
 
-    environment = ENV | {"SMOKE_NAMES": json.dumps([*ENV, "PLAYWRIGHT_BROWSERS_PATH"])}
+    environment = ENV | {
+        "SMOKE_NAMES": json.dumps([*ENV, "PLAYWRIGHT_BROWSERS_PATH"]),
+        "PYTHONPATH": "/smoke",
+    }
     env_args = [arg for name, value in environment.items() for arg in ("-e", f"{name}={value}")]
     container = docker(
         "run",
@@ -121,11 +106,12 @@ def main() -> None:
         "/app/scholar_data",
         "-v",
         "/app/cache",
+        "-v",
+        f"{PROBE_DIR}:/smoke:ro",
         *env_args,
         image,
     ).strip()
     try:
-        check_real_jobs(container)
         check_scheduled_jobs(container)
         print("Cron smoke check passed")
     finally:
