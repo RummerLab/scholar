@@ -6,7 +6,6 @@ The check page goes through scholarly's real parser; no request leaves the proce
 import logging
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from urllib.parse import quote
 
 import pytest
 import requests
@@ -108,11 +107,7 @@ class FakeCrossref:
         self.searches.append((params or {}).get("query.title", url))
         if self.down:
             raise requests.ConnectionError("down")
-        if params is None:  # one work, by DOI
-            message = next(w for w in self.works if url.endswith(quote(w["DOI"], safe="")))
-        else:
-            message = {"items": self.works}
-        body = {"status": "ok", "message": message}
+        body = {"status": "ok", "message": {"items": self.works}}
         return SimpleNamespace(ok=True, status_code=200, json=lambda: body)
 
 
@@ -580,40 +575,3 @@ def test_crossref_family_names_are_not_split_again_by_later_runs(blocked):
         assert bib["author"] == (
             "Jodie L. Rummer and Ingrid E. Van Putten and Vera Te Velde and Reef Group"
         )
-
-
-def published_with_split_names(blocked):
-    """A record as published before names were built from Crossref's parts."""
-    blocked.crossref.works = [work("A", author=DUTCH_AUTHORS)]
-    blocked.fake.rows = [entry("A")]
-    assert blocked.run() == 0
-    data = blocked.load()
-    record = data["publications"][0]
-    del record["authors_source"]
-    record["bib"]["authors_standardised"] = "Rummer, J. L., Putten, I. E. V."
-    blocked.write(data)
-
-
-def test_names_already_published_wrongly_are_corrected(blocked):
-    published_with_split_names(blocked)
-    blocked.crossref.down = True
-    assert blocked.run() == 0  # nothing is lost, and it is tried again
-    assert "authors_source" not in blocked.pubs()["A"]
-
-    blocked.crossref.down = False
-    assert blocked.run() == 0
-    assert blocked.pubs()["A"]["bib"]["authors_standardised"] == DUTCH_NAMES
-
-    blocked.crossref.searches.clear()
-    assert blocked.run() == 0
-    assert blocked.crossref.searches == []
-    assert blocked.pubs()["A"]["bib"]["authors_standardised"] == DUTCH_NAMES
-
-
-def test_names_are_not_taken_from_a_work_with_other_authors(blocked):
-    published_with_split_names(blocked)
-    blocked.crossref.works = [work("A", author=DUTCH_AUTHORS[:2])]
-
-    assert blocked.run() == 0
-
-    assert "authors_source" not in blocked.pubs()["A"]

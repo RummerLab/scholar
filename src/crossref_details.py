@@ -11,7 +11,6 @@ from typing import Any
 from .crossref import (
     CrossrefUnavailableError,
     find_work_by_title,
-    get_crossref_works_response,
     is_recent_miss,
     work_title_matches,
 )
@@ -265,26 +264,8 @@ class CrossrefFallback:
 
         has_details = bool(record.setdefault("bib", {}).get("author"))
         if has_details and record.get("doi"):
-            self._correct_names(record)
             return record, True
         return record, self._look_up(listed, record, has_details)
-
-    def _correct_names(self, record: dict[str, Any]) -> None:
-        """For records completed before the names were built from Crossref's parts."""
-        if (
-            record.get("details_source") != "crossref"
-            or record.get("filled")  # the authors are from Scholar
-            or record.get("authors_source")
-            or self._failures_in_a_row >= MAX_CONSECUTIVE_FAILURES
-        ):
-            return
-        try:
-            response = get_crossref_works_response(record["doi"])
-        except CrossrefUnavailableError:
-            self._failures_in_a_row += 1
-            return
-        self._failures_in_a_row = 0
-        _set_names_from_work(record, (response or {}).get("message") or {})
 
     def _look_up(self, listed: dict[str, Any], record: dict[str, Any], has_details: bool) -> bool:
         """Fill ``record`` from Crossref. False if it has no details and could not ask."""
