@@ -190,3 +190,25 @@ def test_result_page_with_captcha_scripts_is_not_a_block(monkeypatch):
     result = _fetch()
 
     assert (result.citations, result.last_fetched_result) == (0, sc.FETCH_RESULT_SUCCESS)
+
+
+@pytest.mark.parametrize(
+    ("url", "citations"),
+    [
+        ("https://scholar.google.com/scholar?q=x", 3),
+        ("https://scholar.google.com.au/scholar?q=x", 3),
+        ("https://scholar.google.co.uk/scholar?q=x", 3),
+        ("https://scholar.google.de/scholar?q=x", 3),
+        ("https://consent.google.com/ml?continue=https://scholar.google.com/scholar", 57),
+        ("https://www.google.com/sorry/index?continue=https://scholar.google.com/scholar", 57),
+        ("https://scholar.google.com.evil.test/scholar", 57),
+        ("https://evil.test/scholar.google.com", 57),
+        ("https://notscholar.google.com/scholar", 57),
+    ],
+)
+def test_only_pages_served_by_scholar_are_read(monkeypatch, url, citations):
+    _seed()
+    page = SimpleNamespace(ok=True, status_code=200, url=url, text=_result(TITLE, 3))
+    monkeypatch.setattr(sc._scholar_session, "get", lambda *_a, **_k: page)
+
+    assert _fetch().citations == citations

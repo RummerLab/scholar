@@ -15,7 +15,7 @@ import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 import requests
 import requests.adapters
@@ -495,7 +495,7 @@ def _scholar_search(
         return None
     final_url = resp.url or url
     # A recognised page is a result even if its scripts mention captcha
-    if "scholar.google.com" in final_url:
+    if _is_scholar_url(final_url):
         result = _parse_scholar_citations(BeautifulSoup(resp.text, "html.parser"), title)
         if result is not None:
             return result
@@ -555,9 +555,18 @@ def _scholar_search_with_proxy_retries(
     return None
 
 
+# .com, .com.au, .co.uk, .de and so on: Scholar can redirect to a country domain
+_SCHOLAR_HOST_RE = re.compile(r"scholar\.google\.(com(\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2})")
+
+
+def _is_scholar_url(url: str) -> bool:
+    """True if the URL's host is Google Scholar; its query string is not evidence."""
+    return _SCHOLAR_HOST_RE.fullmatch(urlparse(url).hostname or "") is not None
+
+
 def _is_blocked_response(html: str, url: str) -> bool:
     """Detect if Google Scholar has blocked the request (CAPTCHA / rate limit page)."""
-    if "scholar.google.com" not in url:
+    if not _is_scholar_url(url):
         return True
     lower = html.lower()
     # Normal Scholar result pages (or consent/cookie wall) contain one of these; if present, not a block page
