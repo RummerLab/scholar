@@ -300,13 +300,58 @@ def test_metric_errors_are_not_cached(client, monkeypatch, route, fetcher, resul
     )
     fetch = Mock(return_value=result)
     monkeypatch.setattr(serve, fetcher, fetch)
-    response = client.get(f"/{route}/10.1234/fail?refresh=1", headers={"If-None-Match": "*"})
+    response = client.get(f"/{route}/10.1234/fail", headers={"If-None-Match": "*"})
     assert response.status_code == status
     assert response.json["reason"] == "Upstream unavailable"
     assert response.json["last_successful_fetch"] == result.last_successful_fetch
     assert response.headers["Cache-Control"] == "no-store"
     assert "ETag" not in response.headers
-    fetch.assert_called_once_with("10.1234/fail", force_refresh=True)
+    fetch.assert_called_once_with("10.1234/fail", force_refresh=False)
+
+
+@pytest.mark.parametrize(
+    "route,fetcher,result",
+    [
+        (
+            "altmetric",
+            "fetch_altmetric_score",
+            metrics.AltmetricResult(doi="10.1234/fresh", score=None, found=False),
+        ),
+        (
+            "google-citations",
+            "fetch_google_scholar_citations",
+            metrics.ScholarCitationsResult(doi="10.1234/fresh", citations=None, found=False),
+        ),
+        (
+            "crossref",
+            "fetch_crossref_for_api",
+            metrics.CrossrefResult(doi="10.1234/fresh", found=False),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "setting,query,expected",
+    [
+        (None, "?refresh=1", False),
+        ("", "?refresh=1", False),
+        ("0", "?refresh=1", False),
+        ("false", "?refresh=1", False),
+        ("1", "?refresh=1", True),
+        ("1", "", False),
+        ("1", "?refresh=0", False),
+    ],
+)
+def test_refresh_requires_opt_in(
+    client, monkeypatch, route, fetcher, result, setting, query, expected
+):
+    if setting is None:
+        monkeypatch.delenv("ALLOW_REFRESH", raising=False)
+    else:
+        monkeypatch.setenv("ALLOW_REFRESH", setting)
+    fetch = Mock(return_value=result)
+    monkeypatch.setattr(serve, fetcher, fetch)
+    client.get(f"/{route}/10.1234/fresh{query}")
+    fetch.assert_called_once_with("10.1234/fresh", force_refresh=expected)
 
 
 @pytest.mark.parametrize("citations", [0, None])
