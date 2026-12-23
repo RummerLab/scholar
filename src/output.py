@@ -62,7 +62,6 @@ def save_author(
     author["schema_version"] = SCHEMA_VERSION
     if bump_last_fetched:
         author["last_fetched"] = datetime.now().isoformat()
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     write_json_atomic(path, author, indent=4)
     logger.debug("Saved author data to %s", path)
 

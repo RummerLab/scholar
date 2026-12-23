@@ -17,6 +17,7 @@ def write_json_atomic(path: str | os.PathLike[str], data: Any, **dump_kwargs: An
     target = Path(path)
     text = json.dumps(data, **dump_kwargs)  # fail before touching the disk
     tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    target.parent.mkdir(parents=True, exist_ok=True)
     try:
         # A plain create (unlike mkstemp's 0600) honours the umask.
         with open(tmp, "x", encoding="utf-8") as f:

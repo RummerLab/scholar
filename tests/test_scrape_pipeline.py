@@ -485,3 +485,9 @@ def test_time_limit_is_read_from_the_environment(monkeypatch):
     assert Config(scholar_id=SCHOLAR_ID).scrape_timeout_seconds == 4 * 60 * 60
     monkeypatch.setenv("SCRAPE_TIMEOUT_SECONDS", "90")
     assert Config(scholar_id=SCHOLAR_ID).scrape_timeout_seconds == 90
+
+
+def test_first_run_creates_the_data_directory(pipeline, tmp_path):
+    data_dir = tmp_path / "not" / "there"
+    assert pipeline.run(scholar_data_dir=str(data_dir)) == 0
+    assert os.listdir(data_dir) == [pipeline.path.name]
