@@ -18,4 +18,4 @@ scrapling[fetchers]>=0.5.4
 certifi>=2026.11.20
 werkzeug>=3.1.9
 urllib3>=2.8.1
-pillow>=12.3.0
+pillow>=13.0.0
