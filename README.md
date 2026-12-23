@@ -315,6 +315,11 @@ python server.py
 Project and contributor credits are available at `/humans.txt`, served as UTF-8 plain text
 from the repository's `humans.txt` file.
 
+A guide for AI agents ([llms.txt format](https://llmstxt.org/)) is served at `/llms.txt` from
+the repository's `llms.txt` file. It covers this API and links to the news, media and paper
+feeds on rummerlab.com. Update it when routes change. `robots.txt` allows only `/llms.txt`
+and `/humans.txt`.
+
 | URL | Method | Description |
 |-----|--------|-------------|
 | `/` | GET | Welcome message |

@@ -99,11 +99,22 @@ def favicon():
     return "", 204  # No content
 
 
+def _send_root_text_file(name: str):
+    """Serve a version-controlled text file from the project root."""
+    root = Path(__file__).resolve().parents[1]
+    return send_from_directory(root, name, mimetype="text/plain; charset=utf-8")
+
+
 @app.route("/humans.txt", methods=["GET"])
 def humans_txt():
-    """Serve project credits from the version-controlled humans.txt file."""
-    root = Path(__file__).resolve().parents[1]
-    return send_from_directory(root, "humans.txt", mimetype="text/plain; charset=utf-8")
+    """Serve project credits."""
+    return _send_root_text_file("humans.txt")
+
+
+@app.route("/llms.txt", methods=["GET"])
+def llms_txt():
+    """Serve the guide to this API for AI agents (https://llmstxt.org)."""
+    return _send_root_text_file("llms.txt")
 
 
 @app.route("/", methods=["GET"])
@@ -264,7 +275,8 @@ def _validate_doi_for_api(doi: str) -> tuple[str | None, str | None]:
 @app.route("/robots.txt", methods=["GET"])
 def robots_txt():
     """Serve robots.txt to avoid 404s from crawlers and reduce noisy log traffic."""
-    return "User-agent: *\nDisallow: /\n", 200, {"Content-Type": "text/plain; charset=utf-8"}
+    body = "User-agent: *\nAllow: /llms.txt\nAllow: /humans.txt\nDisallow: /\n"
+    return body, 200, {"Content-Type": "text/plain; charset=utf-8"}
 
 
 @app.route("/altmetric/<path:doi>", methods=["GET"])
