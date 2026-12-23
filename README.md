@@ -111,6 +111,21 @@ For local (non-Docker) browser-based DOI fetching on sites that block plain HTTP
 
 A DOI is read from the publication's URL or page, with publisher additions such as `/full`, `.full.pdf`, bioRxiv versions and OUP article numbers removed. A trailing number that could be part of the DOI is kept only if doi.org has that longer DOI registered. If the URL gives nothing, the title is searched on Crossref, then on Google (first 5 results). A title-based match must have the same title, allowing for case, punctuation, markup, truncation with an ellipsis and a missing subtitle. For a Google result, the title is checked against Crossref's record, or against the page if Crossref does not have the DOI.
 
+The Google step is rationed: at most 10 title searches per scholar per run, a title Google had no DOI for is not searched again for 30 days (`cache/google_title_misses.json`), and searching stops for the run when Google returns an error or nothing at all.
+
+### When Google Scholar blocks publication pages
+
+Scholar may answer a publication page with a "Verifying" check. The scraper recognises it and does not retry or try to get past it; after 3 in a row it requests no more publication pages for that scholar's run. Coauthor profile pages are still requested, with the same limit of their own.
+
+Details then come from the profile listing and [Crossref](https://api.crossref.org/documentation):
+
+- A stored record keeps its details and gets the new citation count. Crossref is asked only if it has no authors or no DOI, and only fills empty fields. If a record was completed from Crossref and the listing's title, year or citation text has since changed (a preprint now listed as the journal article, say), it is looked up again, and replaced as a whole only on a confident match.
+- A new publication is completed from Crossref only if one work agrees with the listing: the same title, an author with the scholar's full family name and first initial, a year within one of the listed year, the same journal and volume where both give them, and preprint or published version as listed. Records completed this way have `"details_source": "crossref"` and are replaced when the Scholar page can be read again.
+- Otherwise the record holds only what the profile lists (title, year, citation text and citation count). Nothing is parsed out of the citation text, and no Google search is made. Such a title is looked up on Crossref again after 30 days.
+- Conference and symposium listings are not looked up and get no DOI.
+
+A run like this is complete if the profile was listed in full. It is not if Crossref could not be asked about most of the publications that needed it.
+
 ### Caching
 
 HTTP responses are cached with [requests-cache](https://requests-cache.readthedocs.io/) in `cache/` (SQLite). This includes:
@@ -245,6 +260,9 @@ Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy 
 - `src/doi_resolver.py` – DOI lookup and resolution (with retries)
 - `src/output.py` – Load/save JSON, `schema_version`, `last_fetched`
 - `src/publication_merge.py` – Matching the Scholar listing to stored records
+- `src/scholar_block.py` – Recognising Scholar's check page
+- `src/crossref_details.py` – Publication details from Crossref when a page is blocked
+- `src/google_search_budget.py` – Limit on Google title searches
 - `src/checkpoint.py` – Progress of an unfinished scrape
 - `src/atomic_json.py` – Atomic writes for the shared JSON files
 - `src/time_limit.py` – Wall-clock limit for a scrape
@@ -381,8 +399,8 @@ A DOI request has 17 seconds for all of its upstream lookups (Crossref, Altmetri
 `python main.py <id>` fetches the profile, every publication and then every coauthor (profile totals only, not their publications), and writes `scholar_data/<id>.json` once, when the run completes. `last_fetched` is the time that run started.
 
 - **Progress** is saved to `scholar_data/<id>.checkpoint`, which the API never lists or serves. A run that is killed or times out leaves the served file as it was, and the next run continues from the checkpoint (records over 7 days old are fetched again). Delete the file to start over.
-- **Matching:** the current Scholar listing decides which publications exist and their order. Stored DOIs are matched on `author_pub_id` and reused without requests; blank links are looked up again, and a stored DOI with a publisher addition is corrected. Publications with no DOI are searched for again on each completed run.
-- **Failures:** a publication or coauthor that cannot be fetched keeps its stored record and is tried again on the next run. If more than half of either fail, the run exits non-zero, `last_fetched` is not advanced and the checkpoint is kept; a first-ever run then publishes nothing.
+- **Matching:** the current Scholar listing decides which publications exist and their order. Stored DOIs are matched on `author_pub_id` and reused without requests; blank links are looked up again, and a stored DOI with a publisher addition is corrected. Publications with no DOI are searched for again on each completed run, within the Google search limit above.
+- **Failures:** a publication or coauthor that cannot be fetched keeps its stored record and is tried again on the next run. A blocked page is not a failure (see [above](#when-google-scholar-blocks-publication-pages)). If more than half of either fail, or Crossref fails for most of the publications that needed it, the run exits non-zero, `last_fetched` is not advanced and the checkpoint is kept; a first-ever run then publishes nothing.
 - **Shorter lists:** an empty publication list, or one at least 20% (and 3 entries) shorter than the stored one, is treated as a bad response: the run exits non-zero and changes nothing. If the removals are real, run once with `ALLOW_PUBLICATION_SHRINK=1`, for example `docker compose exec --user app_user -e ALLOW_PUBLICATION_SHRINK=1 cron python main.py <id>`. A truncated coauthor list keeps the stored one.
 - **Time limit:** Scholar blocks can make `scholarly` retry forever, so each scholar is limited to `SCRAPE_TIMEOUT_SECONDS` (Unix only). As an estimate, 250 publications and 100 coauthors take one to two hours at the default delays, most on a first run with many DOI lookups.
 - **Impact factors:** if the Google Sheet cannot be read, stored values are kept.

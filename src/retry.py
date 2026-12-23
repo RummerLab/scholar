@@ -13,8 +13,12 @@ def with_retry(
     max_retries: int = 3,
     base_delay: float = 5.0,
     exceptions: tuple[type[Exception], ...] = (Exception,),
+    give_up_on: tuple[type[Exception], ...] = (),
 ) -> Callable[[Callable[..., T]], Callable[..., T]]:
-    """Decorator that retries a function with exponential backoff."""
+    """Decorator that retries a function with exponential backoff.
+
+    Exceptions in ``give_up_on`` are raised at once, without a retry.
+    """
 
     def decorator(func: Callable[..., T]) -> Callable[..., T]:
         @wraps(func)
@@ -23,6 +27,8 @@ def with_retry(
             for attempt in range(max_retries):
                 try:
                     return func(*args, **kwargs)
+                except give_up_on:
+                    raise
                 except exceptions as e:
                     last_exc = e
                     if attempt < max_retries - 1:

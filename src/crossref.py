@@ -12,9 +12,9 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 import requests
@@ -76,6 +76,8 @@ _NOT_FOUND_STATUSES = (404, 410)
 # up to 2 stored DOIs without checking the title, and version 3 checked it less strictly
 _TITLE_CACHE_VERSION_KEY = "_version"
 _TITLE_CACHE_VERSION = 4
+# A new paper may reach Crossref after it reaches Scholar
+_DETAILS_MISS_AGE = timedelta(days=30)
 
 _logged_failures: set[str] = set()
 _crossref_title_cache: dict[str, Any] | None = None
@@ -276,11 +278,24 @@ def search_doi_by_title(pub_title: str, author_last_name: str) -> str | None:
         return cache[key]
 
     try:
+        items = _search_items(pub_title.strip(), author_last_name or "")
+        doi = _match_doi(items, pub_title.strip(), author_last_name or "")
+    except (CrossrefUnavailableError, AttributeError, KeyError, TypeError):
+        return None
+
+    cache[key] = doi
+    _save_title_cache()
+    return doi
+
+
+def _search_items(title: str, author_last_name: str) -> list[dict[str, Any]]:
+    """Works found by a title search. Raises ``CrossrefUnavailableError`` if it fails."""
+    try:
         params = {
-            "query.title": pub_title.strip(),
+            "query.title": title,
             "rows": 5,
         }
-        if author_last_name and author_last_name.strip():
+        if author_last_name.strip():
             params["query.author"] = author_last_name.strip()
 
         headers = {
@@ -292,9 +307,9 @@ def search_doi_by_title(pub_title: str, author_last_name: str) -> str | None:
             raise CrossrefUnavailableError(f"HTTP {resp.status_code}")
 
         items = resp.json()["message"]["items"]
-        if not isinstance(items, list):
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
             raise ValueError("no item list in response")
-        doi = _match_doi(items, pub_title.strip(), author_last_name or "")
+        return items
     except (
         CrossrefUnavailableError,
         requests.RequestException,
@@ -304,13 +319,43 @@ def search_doi_by_title(pub_title: str, author_last_name: str) -> str | None:
         TypeError,
     ) as e:
         if "crossref_title_search" not in _logged_failures:
-            print_warn(f"Crossref title search failed for '{pub_title[:50]}...': {e}")
+            print_warn(f"Crossref title search failed for '{title[:50]}...': {e}")
             _logged_failures.add("crossref_title_search")
-        return None
+        raise CrossrefUnavailableError(str(e)) from e
 
-    cache[key] = doi
-    _save_title_cache()
-    return doi
+
+def _details_key(title: str, author_last_name: str, context: str) -> str:
+    """Kept apart from DOI searches, whose matching is looser."""
+    return _cache_key(title, f"{author_last_name}|details|{context}")
+
+
+def is_recent_miss(title: str, author_last_name: str, context: str) -> bool:
+    """True if ``find_work_by_title`` recently found nothing for these arguments."""
+    entry = _load_title_cache().get(_details_key(title, author_last_name, context))
+    try:
+        return datetime.now() - datetime.fromisoformat(entry["missed"]) < _DETAILS_MISS_AGE
+    except (TypeError, KeyError, ValueError):
+        return False
+
+
+def find_work_by_title(
+    title: str,
+    author_last_name: str,
+    context: str,
+    choose: Callable[[list[dict[str, Any]]], dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """
+    Search by title and return the whole work that ``choose`` accepts, or ``None``.
+
+    ``context`` is whatever else ``choose`` depends on, so that a miss is remembered only
+    for the same question. Raises ``CrossrefUnavailableError`` if the search fails.
+    """
+    work = choose(_search_items(title, author_last_name))
+    if work is None:
+        key = _details_key(title, author_last_name, context)
+        _load_title_cache()[key] = {"missed": datetime.now().isoformat()}
+        _save_title_cache()
+    return work
 
 
 def fetch_crossref_details(doi: str, force_refresh: bool = False) -> CrossrefResponse | None:
