@@ -69,7 +69,10 @@ SICI = "10.1002/(sici)1097-0010(199601)70:1<1::aid-jsfa1>3.0.co;2-x"
         # Elsevier
         ("https://doi.org/10.1016/S0140-6736(20)30183-5", "10.1016/s0140-6736(20)30183-5"),
         ("https://www.sciencedirect.com/science/article/pii/S1095643313002031", None),
-        ("https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(20)30183-5/fulltext", None),
+        (
+            "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(20)30183-5/fulltext",
+            None,
+        ),
         # bioRxiv
         (
             "https://www.biorxiv.org/content/10.1101/2020.01.01.123456v1",
@@ -84,7 +87,10 @@ SICI = "10.1002/(sici)1097-0010(199601)70:1<1::aid-jsfa1>3.0.co;2-x"
             "10.1101/123456",
         ),
         # Versions that are part of the DOI
-        ("https://www.researchsquare.com/article/10.21203/rs.3.rs-12345/v1", "10.21203/rs.3.rs-12345/v1"),
+        (
+            "https://www.researchsquare.com/article/10.21203/rs.3.rs-12345/v1",
+            "10.21203/rs.3.rs-12345/v1",
+        ),
         ("https://doi.org/10.6084/m9.figshare.123456.v1", "10.6084/m9.figshare.123456.v1"),
         # PLOS
         (
@@ -108,7 +114,10 @@ SICI = "10.1002/(sici)1097-0010(199601)70:1<1::aid-jsfa1>3.0.co;2-x"
             "https://www.tandfonline.com/doi/full/10.1080/10236244.2020.1234567?needAccess=true",
             "10.1080/10236244.2020.1234567",
         ),
-        ("https://www.tandfonline.com/doi/abs/10.1080/02755947.2012.675902", "10.1080/02755947.2012.675902"),
+        (
+            "https://www.tandfonline.com/doi/abs/10.1080/02755947.2012.675902",
+            "10.1080/02755947.2012.675902",
+        ),
         # Others
         ("https://dx.doi.org/10.14288/1.0071389", "10.14288/1.0071389"),
         ("https://open.library.ubc.ca/collections/x/10.14288/1.0071389", "10.14288/1.0071389"),
@@ -169,9 +178,14 @@ def test_trailing_number_is_not_guessed_during_an_outage(registry):
     ("html", "expected"),
     [
         (
-            '<meta name="citation_doi" content="10.1111/one">'
+            '<meta name="prism.doi" content="10.1111/one">'
             '<meta name="DC.identifier" content="10.1111/two">',
             ["10.1111/one", "10.1111/two"],
+        ),
+        (
+            '<meta name="citation_doi" content="10.1111/one">'
+            '<meta name="DC.identifier" content="10.1111/two">',
+            ["10.1111/one"],
         ),
         ("<meta content='doi:10.1111/One' name='dc.identifier' />", ["10.1111/one"]),
         (

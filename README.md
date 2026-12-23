@@ -101,6 +101,10 @@ The override disables Watchtower updates for the locally built containers. For C
 
 For local (non-Docker) browser-based DOI fetching on sites that block plain HTTP, install [Scrapling](https://github.com/D4Vinci/Scrapling) browser deps with `scrapling install` after `pip install -r requirements.txt`.
 
+### DOI lookup
+
+A DOI is read from the publication's URL or page, with publisher additions such as `/full`, `.full.pdf`, bioRxiv versions and OUP article numbers removed. A trailing number that could be part of the DOI is kept only if doi.org has that longer DOI registered. If the URL gives nothing, the title is searched on Crossref, then on Google (first 5 results). A title-based match must have the same title, allowing for case, punctuation, markup, truncation with an ellipsis and a missing subtitle. For a Google result, the title is checked against Crossref's record, or against the page if Crossref does not have the DOI.
+
 ### Caching
 
 HTTP responses are cached with [requests-cache](https://requests-cache.readthedocs.io/) in `cache/` (SQLite). This includes:
