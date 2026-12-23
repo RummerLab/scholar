@@ -62,7 +62,7 @@ def _http(monkeypatch, *, status: int = 200, body: str = "", error=None) -> None
             ok=status < 400, status_code=status, reason="", json=lambda: json.loads(body)
         )
 
-    monkeypatch.setattr(cr.requests, "get", get)
+    monkeypatch.setattr(cr._crossref_session, "get", get)
 
 
 @pytest.mark.parametrize(
