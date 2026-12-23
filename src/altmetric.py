@@ -68,26 +68,36 @@ def _get_with_proxy_retries(
     headers: dict[str, str],
     timeout: int = 30,
     allow_redirects: bool = True,
+    force_refresh: bool = False,
 ) -> requests.Response:
     """
     Try session.get(url, ...) with Tor proxy first (up to 3 attempts), then
-    each SOCKS5 proxy in turn; return first successful response. Raises the
-    last RequestException if all attempts fail.
+    each SOCKS5 proxy in turn; return the first response that is not a block
+    (403, 429 or 5xx). If every attempt is blocked or fails, return the last
+    blocked response, or raise the last RequestException if there was none.
+    force_refresh makes a cached session send a real request.
     """
     proxies_list = get_request_proxy_chain()
+    blocked: requests.Response | None = None
     last_e: requests.RequestException | None = None
     for proxies in proxies_list:
         try:
-            return session.get(
+            resp = session.get(
                 url,
                 headers=headers,
                 timeout=timeout,
                 allow_redirects=allow_redirects,
                 proxies=proxies,
+                force_refresh=force_refresh,
             )
         except requests.RequestException as e:
             last_e = e
             continue
+        if resp.status_code not in (403, 429) and resp.status_code < 500:
+            return resp
+        blocked = resp
+    if blocked is not None:  # a 4xx/5xx Response is falsy
+        return blocked
     if last_e is not None:
         raise last_e
     raise requests.RequestException("Altmetric request failed (no proxies tried)")
@@ -129,6 +139,8 @@ class ScrapedAltmetricDetails:
     cited_by_peer_review_sites_count: int | None = None
     mendeley_readers: int | None = None
     altmetric_id: str | None = None
+    # Internal: the badge embed failed, so its counts are missing. Not part of the API.
+    embed_failed: bool = False
 
 
 def _coerce_int(value) -> int | None:
@@ -158,8 +170,13 @@ def _parse_embed_response(data: dict[str, Any]) -> AltmetricEmbedResponse:
     )
 
 
-def _fetch_altmetric_embed(altmetric_id: str) -> AltmetricEmbedResponse | None:
-    """Fetch Altmetric badge embed data for a given Altmetric ID. Cached 1 week."""
+def _fetch_altmetric_embed(
+    altmetric_id: str, force_refresh: bool = False
+) -> AltmetricEmbedResponse | None:
+    """
+    Fetch Altmetric badge embed data for a given Altmetric ID. Cached 1 week.
+    Returns None if the data could not be read, including on a 404.
+    """
     url = f"{ALT_EMBED_BASE}/{altmetric_id}?callback=_altmetric.embed_callback"
     headers = {
         "User-Agent": USER_AGENT,
@@ -173,18 +190,23 @@ def _fetch_altmetric_embed(altmetric_id: str) -> AltmetricEmbedResponse | None:
             headers=headers,
             timeout=30,
             allow_redirects=False,
+            force_refresh=force_refresh,
         )
         resp.raise_for_status()
-        body = resp.text.strip()
-        json_str = body.replace("_altmetric.embed_callback(", "").rstrip(");").rstrip(";")
-        data = json.loads(json_str)
-        return _parse_embed_response(data)
     except requests.RequestException as e:
         if altmetric_id not in _logged_failures:
             print_warn(f"Altmetric embed fetch failed for id {altmetric_id}: {e}")
             _logged_failures.add(altmetric_id)
         return None
-    except (json.JSONDecodeError, KeyError) as e:
+    try:
+        body = resp.text.strip()
+        json_str = body.replace("_altmetric.embed_callback(", "").rstrip(");").rstrip(";")
+        data = json.loads(json_str)
+        if not isinstance(data, dict):
+            raise ValueError("embed JSON is not an object")
+        return _parse_embed_response(data)
+    except ValueError as e:
+        _evict_from_http_cache(_altmetric_embed_session, resp)
         if altmetric_id not in _logged_failures:
             print_warn(f"Altmetric embed parse failed for id {altmetric_id}: {e}")
             _logged_failures.add(altmetric_id)
@@ -232,7 +254,9 @@ def _parse_score_panel(soup: BeautifulSoup) -> dict:
     return out
 
 
-def _parse_details_page(doi: str, resp: requests.Response) -> ScrapedAltmetricDetails | None:
+def _parse_details_page(
+    doi: str, resp: requests.Response, force_refresh: bool = False
+) -> ScrapedAltmetricDetails | None:
     """Parse a details page; None when it holds no publication metadata."""
     title: str | None = None
     link_href: str | None = None
@@ -292,8 +316,10 @@ def _parse_details_page(doi: str, resp: requests.Response) -> ScrapedAltmetricDe
         if match:
             altmetric_id = match.group(1)
     panel = _parse_score_panel(soup)
+    embed_failed = False
     if altmetric_id:
-        embed_data = _fetch_altmetric_embed(altmetric_id)
+        embed_data = _fetch_altmetric_embed(altmetric_id, force_refresh)
+        embed_failed = embed_data is None
         if embed_data:
             p = panel or {}
             p["score"] = embed_data.score if embed_data.score is not None else p.get("score")
@@ -339,16 +365,19 @@ def _parse_details_page(doi: str, resp: requests.Response) -> ScrapedAltmetricDe
         cited_by_peer_review_sites_count=p.get("cited_by_peer_review_sites_count"),
         mendeley_readers=p.get("mendeley_readers"),
         altmetric_id=altmetric_id,
+        embed_failed=embed_failed,
     )
 
 
-def _evict_from_http_cache(resp: requests.Response) -> None:
-    """Drop an unusable page so a retry asks Altmetric again instead of replaying it."""
+def _evict_from_http_cache(session: requests_cache.CachedSession, resp: requests.Response) -> None:
+    """Drop an unusable response so a retry asks Altmetric again instead of replaying it."""
     # After a redirect the final page is cached under the first request too
-    _altmetric_session.cache.delete(requests=[r.request for r in (*resp.history, resp)])
+    session.cache.delete(requests=[r.request for r in (*resp.history, resp)])
 
 
-def fetch_altmetric_details(doi: str) -> ScrapedAltmetricDetails | None:
+def fetch_altmetric_details(
+    doi: str, force_refresh: bool = False
+) -> ScrapedAltmetricDetails | None:
     """
     Fetch and parse Altmetric details for a DOI.
 
@@ -356,6 +385,8 @@ def fetch_altmetric_details(doi: str) -> ScrapedAltmetricDetails | None:
     plus metrics (score from badge URL, mention counts, Mendeley) from the HTML.
     Returns None only if Altmetric does not track the DOI (404 or 410). Raises
     AltmetricUnavailableError for anything else, so callers keep cached data.
+    A failed badge embed request is reported as embed_failed on the result.
+    force_refresh bypasses the HTTP caches and replaces what they hold.
     """
     doi = normalize_doi(doi)
     # Altmetric expects the DOI slash unencoded; quote(doi, safe="/") preserves it
@@ -373,6 +404,7 @@ def fetch_altmetric_details(doi: str) -> ScrapedAltmetricDetails | None:
             headers=headers,
             timeout=30,
             allow_redirects=True,
+            force_refresh=force_refresh,
         )
     except requests.RequestException as e:
         raise AltmetricUnavailableError(f"request failed: {e}") from e
@@ -382,11 +414,12 @@ def fetch_altmetric_details(doi: str) -> ScrapedAltmetricDetails | None:
         raise AltmetricUnavailableError(f"HTTP {resp.status_code}")
 
     try:
-        details = _parse_details_page(doi, resp)
+        details = _parse_details_page(doi, resp, force_refresh)
     except Exception as e:
-        _evict_from_http_cache(resp)
+        _evict_from_http_cache(_altmetric_session, resp)
         raise AltmetricUnavailableError(f"parse error: {e}") from e
     if details is None:
-        _evict_from_http_cache(resp)  # e.g. a challenge page or changed markup
+        # e.g. a challenge page or changed markup
+        _evict_from_http_cache(_altmetric_session, resp)
         raise AltmetricUnavailableError("page has no publication metadata")
     return details

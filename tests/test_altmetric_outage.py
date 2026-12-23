@@ -19,11 +19,29 @@ DOI = "10.1000/altmetric-outage"
 OLD = {"found": True, "score": 5, "details": {"doi": DOI, "score": 5, "title": "Old"}}
 PAGE = '<div class="document-header"><h1>New title</h1></div>'
 CHALLENGE = "<html><title>Attention Required! | Cloudflare</title></html>"
+TRACKED_PAGE = '<link rel="canonical" href="https://www.altmetric.com/details/1">' + PAGE
+EMBED = '_altmetric.embed_callback({"score": 9, "cited_by_msm_count": 3});'
+OLD_COUNTS = {
+    "score": 5,
+    "cited_by_posts_count": 11,
+    "cited_by_accounts_count": 10,
+    "cited_by_msm_count": 2,
+    "cited_by_bluesky_count": 4,
+    "cited_by_tweeters_count": 6,
+    "cited_by_peer_review_sites_count": 1,
+    "mendeley_readers": 40,
+}
+OLD_TRACKED = {
+    "found": True,
+    "score": 5,
+    "details": {"doi": DOI, "title": "Old", "journal": "Old journal", **OLD_COUNTS},
+}
 
 
 @pytest.fixture(autouse=True)
 def _cache_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(sc, "CACHE_DIR", str(tmp_path))
+    _embed_replies(monkeypatch, (503, ""))  # never let a test reach the real endpoint
 
 
 class _Adapter(requests.adapters.BaseAdapter):
@@ -54,11 +72,19 @@ class _Adapter(requests.adapters.BaseAdapter):
         pass
 
 
-def _altmetric_replies(monkeypatch, *replies) -> None:
+def _cached_session(*replies) -> requests_cache.CachedSession:
     session = requests_cache.CachedSession(backend="memory", allowable_codes=(200, 301))
     session.mount("https://", _Adapter(*replies))
-    monkeypatch.setattr(am, "_altmetric_session", session)
+    return session
+
+
+def _altmetric_replies(monkeypatch, *replies) -> None:
+    monkeypatch.setattr(am, "_altmetric_session", _cached_session(*replies))
     monkeypatch.setattr(am, "get_request_proxy_chain", lambda: [None])
+
+
+def _embed_replies(monkeypatch, *replies) -> None:
+    monkeypatch.setattr(am, "_altmetric_embed_session", _cached_session(*replies))
 
 
 def _allowed_author(monkeypatch) -> None:
@@ -215,6 +241,197 @@ def test_api_response_does_not_expose_the_warning(monkeypatch):
         "last_successful_fetch",
         "last_fetched_result",
     }
+
+
+EMBED_FAILURES = [
+    (403, ""),
+    (404, ""),
+    (503, ""),
+    requests.Timeout("slow"),
+    (200, "<html>blocked</html>"),
+    (200, "_altmetric.embed_callback(null);"),
+    (200, "_altmetric.embed_callback([1]);"),
+    (301, ""),
+]
+
+
+@pytest.mark.parametrize("reply", EMBED_FAILURES)
+def test_failed_embed_keeps_previous_counts_and_score(monkeypatch, reply):
+    _seed(OLD_TRACKED, expired=True)
+    previous = _entry()["last_successful_fetch"]
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
+    _embed_replies(monkeypatch, reply)
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert result.score == 5
+    assert {key: result.details[key] for key in OLD_COUNTS} == OLD_COUNTS
+    # The page was read, so its values replace the old ones.
+    assert (result.details["title"], result.details["journal"]) == ("New title", None)
+    assert result.last_fetched_result == sc.FETCH_RESULT_ERROR
+    assert result.last_successful_fetch == previous
+    assert _entry()["details"] == result.details
+    assert _entry()["score"] == 5
+    assert _entry()["warning"]
+    assert _ttl() <= timedelta(hours=12)
+
+
+def test_values_on_the_page_win_over_old_ones_when_the_embed_fails(monkeypatch):
+    _seed(OLD_TRACKED, expired=True)
+    _allowed_author(monkeypatch)
+    panel = (
+        '<div class="score-panel"><img src="https://badges.altmetric.com/?score=7">'
+        '<dl class="mention-counts"><dt>Bluesky</dt><dd><strong>8</strong></dd></dl></div>'
+    )
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE + panel))
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert (result.score, result.details["score"], _entry()["score"]) == (7, 7, 7)
+    assert result.details["cited_by_bluesky_count"] == 8
+    assert result.details["cited_by_msm_count"] == 2
+
+
+def test_counts_survive_repeated_embed_failures(monkeypatch):
+    _seed(OLD_TRACKED, expired=True)
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
+
+    sc.fetch_altmetric_score(DOI, force_refresh=True)
+    result = sc.fetch_altmetric_score(DOI, force_refresh=True)
+
+    assert {key: result.details[key] for key in OLD_COUNTS} == OLD_COUNTS
+
+
+def test_failed_embed_without_previous_data_returns_the_page(monkeypatch):
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert (result.found, result.score, result.details["title"]) == (True, None, "New title")
+    assert result.last_fetched_result == sc.FETCH_RESULT_ERROR
+    assert result.last_successful_fetch is None
+    assert "last_successful_fetch" not in _entry()
+    assert _entry()["warning"]
+
+
+def test_successful_embed_does_not_fill_in_old_counts(monkeypatch):
+    _seed(OLD_TRACKED, expired=True)
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
+    _embed_replies(monkeypatch, (200, EMBED))
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert (result.score, result.details["cited_by_msm_count"]) == (9, 3)
+    assert result.details["cited_by_posts_count"] is None
+    assert result.last_fetched_result == sc.FETCH_RESULT_SUCCESS
+    assert "warning" not in _entry()
+
+
+def test_page_without_altmetric_id_is_not_an_embed_failure(monkeypatch):
+    _seed(OLD_TRACKED, expired=True)
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, (200, PAGE))
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert result.last_fetched_result == sc.FETCH_RESULT_SUCCESS
+    assert result.details["cited_by_msm_count"] is None
+    assert "warning" not in _entry()
+    assert _ttl() > timedelta(days=13)
+
+
+@pytest.mark.parametrize("embed", [(200, EMBED), (503, "")])
+def test_embed_outcome_does_not_change_the_response_fields(monkeypatch, embed):
+    _allowed_author(monkeypatch)
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
+    _embed_replies(monkeypatch, embed)
+
+    result = sc.fetch_altmetric_score(DOI)
+
+    assert set(result.details) == {
+        "doi",
+        "title",
+        "journal",
+        "published_text",
+        "year",
+        "authors",
+        "url",
+        "altmetric_id",
+        *OLD_COUNTS,
+    }
+    assert _entry()["details"] == result.details
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["<html>blocked</html>", "_altmetric.embed_callback(null);"],
+)
+def test_unusable_embed_is_not_replayed_from_the_http_cache(monkeypatch, body):
+    _altmetric_replies(monkeypatch, (200, TRACKED_PAGE))
+    _embed_replies(monkeypatch, (200, body), (200, EMBED))
+
+    assert am.fetch_altmetric_details(DOI).cited_by_msm_count is None
+    assert am.fetch_altmetric_details(DOI).cited_by_msm_count == 3
+
+
+class _ProxySession:
+    """Answer each proxy with the next status, or raise the next exception."""
+
+    def __init__(self, monkeypatch, *replies):
+        self.replies = replies
+        self.used: list[str] = []
+        chain = [{"https": f"proxy{i}"} for i in range(len(replies))]
+        monkeypatch.setattr(am, "get_request_proxy_chain", lambda: chain)
+
+    def get(self, _url, *, proxies, **_kwargs):
+        reply = self.replies[len(self.used)]
+        self.used.append(proxies["https"])
+        if isinstance(reply, Exception):
+            raise reply
+        response = requests.Response()
+        response.status_code = reply
+        return response
+
+    def fetch(self) -> int:
+        return am._get_with_proxy_retries(self, "https://example.invalid", headers={}).status_code
+
+
+@pytest.mark.parametrize("blocked", [403, 429, 500, 503])
+def test_blocked_response_tries_the_next_proxy(monkeypatch, blocked):
+    session = _ProxySession(monkeypatch, blocked, 200, 200)
+
+    assert session.fetch() == 200
+    assert session.used == ["proxy0", "proxy1"]
+
+
+@pytest.mark.parametrize("status", [200, 404, 410])
+def test_answer_from_altmetric_is_returned_at_once(monkeypatch, status):
+    session = _ProxySession(monkeypatch, status, 200)
+
+    assert session.fetch() == status
+    assert session.used == ["proxy0"]
+
+
+@pytest.mark.parametrize(
+    "replies",
+    [(403, 429), (429, requests.Timeout("slow")), (requests.Timeout("slow"), 429)],
+)
+def test_all_proxies_blocked_returns_the_last_response(monkeypatch, replies):
+    session = _ProxySession(monkeypatch, *replies)
+
+    assert session.fetch() == 429
+    assert len(session.used) == 2
+
+
+def test_all_proxies_failing_raises(monkeypatch):
+    session = _ProxySession(monkeypatch, requests.Timeout("a"), requests.ConnectionError("b"))
+
+    with pytest.raises(requests.ConnectionError):
+        session.fetch()
 
 
 @pytest.fixture

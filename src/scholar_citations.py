@@ -88,6 +88,18 @@ FETCH_RESULT_ERROR = "error"
 _NO_CROSSREF_METADATA = "Crossref returned no metadata (API error or DOI not found)"
 _CROSSREF_UNAVAILABLE_WARNING = "Crossref request failed; showing previously cached data"
 _ALTMETRIC_UNAVAILABLE_WARNING = "Altmetric request failed; showing previously cached data"
+_ALTMETRIC_EMBED_WARNING = "Altmetric badge request failed; counts may be previously cached"
+# Details fields the badge embed supplies
+_ALTMETRIC_EMBED_FIELDS = (
+    "score",
+    "cited_by_posts_count",
+    "cited_by_accounts_count",
+    "cited_by_msm_count",
+    "cited_by_bluesky_count",
+    "cited_by_tweeters_count",
+    "cited_by_peer_review_sites_count",
+    "mendeley_readers",
+)
 CACHE_DIR = os.environ.get("DOI_METRICS_CACHE_DIR", "")
 if not CACHE_DIR:
     base = os.environ.get("CACHE_DIR", "cache")
@@ -598,14 +610,26 @@ class AltmetricResult:
     error_reason: str | None = None  # When found=False: why (for API JSON)
 
 
-def _keep_previous_altmetric(doi: str, cached: dict | None, warning: str) -> AltmetricResult:
+def _keep_previous_altmetric(
+    doi: str, cached: dict | None, warning: str, *, partial: dict | None = None
+) -> AltmetricResult:
     """
     Serve what was cached before a failed lookup and mark it for retry.
+    ``partial`` holds details read without the badge embed: its values win, and the
+    cached entry only fills in what the embed would have supplied.
     Call only once the author is known to be allowed, or when ``cached`` was found.
     """
     previous = cached if cached and cached.get("found") else None
-    score = previous.get("score") if previous else None
-    details = previous.get("details") if previous else {"doi": doi, "score": None}
+    if partial is None:
+        score = previous.get("score") if previous else None
+        details = previous.get("details") if previous else {"doi": doi, "score": None}
+    else:
+        old = (previous.get("details") if previous else None) or {}
+        details = dict(partial)
+        for field in _ALTMETRIC_EMBED_FIELDS:
+            if details.get(field) is None:
+                details[field] = old.get(field)
+        score = details["score"]
     _write_cache(
         doi,
         "altmetric",
@@ -728,12 +752,16 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
         )
 
     try:
-        details = fetch_altmetric_details(doi)
+        details = fetch_altmetric_details(doi, force_refresh=force_refresh)
     except AltmetricUnavailableError as e:
         logger.warning("Altmetric fetch failed for DOI %s: %s", doi, e)
         return _keep_previous_altmetric(doi, cached, _ALTMETRIC_UNAVAILABLE_WARNING)
     if details:
         details_dict = asdict(details)
+        if details_dict.pop("embed_failed"):
+            return _keep_previous_altmetric(
+                doi, cached, _ALTMETRIC_EMBED_WARNING, partial=details_dict
+            )
         score = details.score
     else:
         details_dict = {"doi": doi, "score": None}
