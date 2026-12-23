@@ -69,7 +69,7 @@ def _all_dois_from_scholar_data() -> set[str]:
         try:
             with path.open(encoding="utf-8") as f:
                 data = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except json.JSONDecodeError, OSError:
             continue
         author_name = (data.get("name") or "").strip()
         if not _authors_contain_allowed([author_name]):

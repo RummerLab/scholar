@@ -43,7 +43,7 @@ def _misses() -> dict[str, str]:
             for key, at in stored.items()
             if datetime.now() - datetime.fromisoformat(at) < MISS_AGE
         }
-    except (OSError, ValueError, TypeError, AttributeError):
+    except OSError, ValueError, TypeError, AttributeError:
         return {}
 
 

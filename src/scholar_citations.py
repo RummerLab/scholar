@@ -173,7 +173,7 @@ def _read_cache_json_object(path: Path) -> dict | None:
     try:
         with path.open(encoding="utf-8") as f:
             data = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except json.JSONDecodeError, OSError:
         return None
     return data if isinstance(data, dict) else None
 
@@ -269,7 +269,7 @@ def _read_cache(doi: str, prefix: str) -> tuple[dict | None, bool]:
         if _now_for_comparison(exp_dt) > exp_dt:
             return data, True
         return data, False
-    except (OSError, TypeError):
+    except OSError, TypeError:
         return None, True
 
 
