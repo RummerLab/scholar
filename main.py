@@ -12,6 +12,7 @@ import src.cache_config  # noqa: F401 - configure HTTP cache before any requests
 from src import journal_impact_factor
 from src.checkpoint import Checkpoint
 from src.config import Config
+from src.crossref_details import CrossrefFallback, is_conference_venue, merge_stored
 from src.doi_resolver import resolve_doi_for_publication
 from src.excluded_dois import drop_excluded, load_exclusions
 from src.logging_config import setup_logging
@@ -22,6 +23,7 @@ from src.publication_merge import (
     unique_publications,
     with_listing_fields,
 )
+from src.scholar_block import ScholarBlockedError
 from src.scholar_fetcher import fetch_profile, fill_coauthor, fill_publication
 from src.standardise import standardise_authors
 from src.time_limit import TimeLimitExceeded, time_limit
@@ -29,6 +31,8 @@ from src.time_limit import TimeLimitExceeded, time_limit
 log = logging.getLogger(__name__)
 
 _DOI_FIELDS = ("doi", "doi_link", "doi_short", "doi_short_link", "doi_resolved_link")
+# Check pages in a row after which no more pages of that kind are requested
+_BLOCKS_BEFORE_STOPPING = 3
 
 
 def _journal_name(bib: dict) -> str:
@@ -36,17 +40,12 @@ def _journal_name(bib: dict) -> str:
     return "" if journal == "null" else journal
 
 
-def _journal_is_symposium_or_conference(journal: str) -> bool:
-    j = (journal or "").strip().lower()
-    return any(x in j for x in ["symposium", "conference", "workshop", "annual meeting"])
-
-
 def _enrich_publication(pub: dict, author_name: str, previous_pub: dict | None) -> dict:
     """Add standardised authors and DOI fields to a freshly filled publication."""
     bib = pub.setdefault("bib", {})
     bib["authors_standardised"] = standardise_authors(bib.get("author", ""))
 
-    if _journal_is_symposium_or_conference(_journal_name(bib)):
+    if is_conference_venue(_journal_name(bib)):
         pub.update(dict.fromkeys(_DOI_FIELDS, ""))
         return pub
 
@@ -67,6 +66,22 @@ def _enrich_publication(pub: dict, author_name: str, previous_pub: dict | None) 
 
     pub.update({key: doi_res.get(key) or "" for key in _DOI_FIELDS})
     return pub
+
+
+def _blocked_publication(
+    fallback: CrossrefFallback, item: dict, previous_pub: dict | None
+) -> tuple[dict, bool]:
+    """The record for a publication whose page is blocked, and False if it is incomplete."""
+    record, complete = fallback.complete(item, previous_pub)
+    if record.get("doi"):
+        # Looks up only the links that are blank; a stored or Crossref DOI needs no search
+        record = _enrich_publication(record, fallback.scholar_name, record)
+    else:
+        # Not _enrich_publication: without a DOI it would search Google for one
+        record = {**dict.fromkeys(_DOI_FIELDS, ""), **record}
+        if author := record["bib"].get("author"):
+            record["bib"]["authors_standardised"] = standardise_authors(author)
+    return record, complete
 
 
 def _stored_impact_factors(publications: list) -> dict[str, str]:
@@ -92,7 +107,7 @@ def _apply_impact_factors(publications: list, previous_pubs: list) -> None:
     for pub in publications:
         bib = pub.setdefault("bib", {})
         journal = _journal_name(bib)
-        if _journal_is_symposium_or_conference(journal):
+        if is_conference_venue(journal):
             bib["impact_factor"] = ""
         elif journal:
             if sheet and journal not in factors:
@@ -109,6 +124,7 @@ def _collect(
     listing: list[dict],
     id_key: str,
     fill: Callable[[dict, dict | None], dict],
+    blocked: Callable[[dict, dict | None], tuple[dict, bool]],
     previous: list[dict | None],
     checkpoint: Checkpoint,
     delay: float,
@@ -116,9 +132,11 @@ def _collect(
     """Return one record per listing entry, and how many could not be fetched.
 
     A failed entry keeps its stored record (or stays as listed) and is not
-    checkpointed, so the next run tries it again.
+    checkpointed, so the next run tries it again. An entry whose page is blocked
+    comes from ``blocked`` and is not checkpointed either. After repeated blocks no
+    more pages are requested.
     """
-    records, failed = [], 0
+    records, failed, blocks = [], 0, 0
     for number, (item, prev) in enumerate(zip(listing, previous), start=1):
         key = item.get(id_key)
         done = checkpoint.get(section, key)
@@ -126,31 +144,53 @@ def _collect(
             records.append(with_listing_fields(done, item))
             continue
         label = item.get("name") or (item.get("bib") or {}).get("title")
-        log.info("Fetching %s %d/%d: %s", section, number, len(listing), label)
-        try:
-            record = fill(item, prev)
-        except Exception as e:
-            log.warning("Could not fetch %s: %s", label, e)
-            failed += 1
-            if prev is not None:
-                record = with_listing_fields(prev, item)
-            elif section == "publications":
-                record = {**item, **dict.fromkeys(_DOI_FIELDS, "")}
+        is_blocked = blocks >= _BLOCKS_BEFORE_STOPPING
+        if not is_blocked:
+            log.info("Fetching %s %d/%d: %s", section, number, len(listing), label)
+            try:
+                record = fill(item, prev)
+            except ScholarBlockedError as e:
+                log.info("%s", e)
+                is_blocked = True
+                blocks += 1
+                if blocks == _BLOCKS_BEFORE_STOPPING:
+                    log.warning(
+                        "Google is blocking the pages of %s; not requesting any more this run",
+                        section,
+                    )
+            except Exception as e:
+                log.warning("Could not fetch %s: %s", label, e)
+                blocks = 0
+                failed += 1
+                if prev is not None:
+                    record = with_listing_fields(prev, item)
+                elif section == "publications":
+                    record = {**item, **dict.fromkeys(_DOI_FIELDS, "")}
+                else:
+                    record = item
             else:
-                record = item
-            records.append(record)
-        else:
-            records.append(record)
-            checkpoint.put(section, key, record)
+                blocks = 0
+                checkpoint.put(section, key, record)
+        if is_blocked:
+            try:
+                record, complete = blocked(item, prev)
+            except Exception as e:
+                log.warning("Could not complete %s: %s", label, e)
+                record, complete = merge_stored(item, prev), False
+            failed += not complete
+        records.append(record)
         time.sleep(delay)
     return records, failed
 
 
-def _fetch(config: Config, previous: dict, checkpoint: Checkpoint) -> tuple[dict, int, int] | None:
+def _fetch(
+    config: Config, previous: dict, checkpoint: Checkpoint
+) -> tuple[dict, int, int, bool] | None:
     """Fetch the profile and every record on it.
 
-    Returns the author and the numbers of failed publications and coauthors, or
-    ``None`` if nothing may be published.
+    Returns the author, the numbers of failed publications and coauthors, and whether
+    Crossref failed for most publications that needed it; or ``None`` if nothing may be
+    published.
     """
     log.info("Fetching author profile (may encounter CAPTCHA in Docker)")
     try:
@@ -175,16 +215,26 @@ def _fetch(config: Config, previous: dict, checkpoint: Checkpoint) -> tuple[dict
     def fill_pub(item: dict, prev: dict | None) -> dict:
         return _enrich_publication(fill_publication(item), author.get("name", ""), prev)
 
+    fallback = CrossrefFallback(author.get("name", ""))
+
     # Publications first: coauthors matter less.
     publications, failed_pubs = _collect(
         "publications",
         listing,
         "author_pub_id",
         fill_pub,
+        lambda item, prev: _blocked_publication(fallback, item, prev),
         match_previous(listing, previous.get("publications")),
         checkpoint,
         config.publication_delay_seconds,
     )
+
+    if fallback.lookups:
+        log.info(
+            "Asked Crossref about %d publications without details; %d could not be checked",
+            fallback.lookups,
+            fallback.failed,
+        )
 
     coauthors = author.get("coauthors", [])
     stored = {c.get("scholar_id"): c for c in previous.get("coauthors") or []}
@@ -198,6 +248,7 @@ def _fetch(config: Config, previous: dict, checkpoint: Checkpoint) -> tuple[dict
             coauthors,
             "scholar_id",
             lambda item, prev: fill_coauthor(item),
+            lambda item, prev: (merge_stored(item, prev), True),
             [stored.get(c.get("scholar_id")) for c in coauthors],
             checkpoint,
             config.coauthor_delay_seconds,
@@ -206,7 +257,8 @@ def _fetch(config: Config, previous: dict, checkpoint: Checkpoint) -> tuple[dict
     # Listed entries have no DOI yet, and a removal can happen while a run is going.
     author["publications"] = drop_excluded(publications, load_exclusions(config.scholar_data_dir))
     author["coauthors"] = coauthors
-    return author, failed_pubs, failed_coauthors
+    crossref_failed = fallback.failed * 2 > fallback.lookups
+    return author, failed_pubs, failed_coauthors, crossref_failed
 
 
 def _scrape(config: Config, previous: dict) -> int:
@@ -232,10 +284,14 @@ def _scrape(config: Config, previous: dict) -> int:
         return 1
     if fetched is None:
         return 1
-    author, failed_pubs, failed_coauthors = fetched
+    author, failed_pubs, failed_coauthors, crossref_failed = fetched
     publications, coauthors = author["publications"], author["coauthors"]
 
-    largely_failed = failed_pubs * 2 > len(publications) or failed_coauthors * 2 > len(coauthors)
+    largely_failed = (
+        crossref_failed
+        or failed_pubs * 2 > len(publications)
+        or failed_coauthors * 2 > len(coauthors)
+    )
     log.info(
         "%d of %d publications and %d of %d coauthors could not be fetched",
         failed_pubs,

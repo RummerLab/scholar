@@ -7,23 +7,28 @@ from typing import Any
 from scholarly import scholarly
 
 from .retry import with_retry
+from .scholar_block import ScholarBlockedError, detect_block_pages
 
 logger = logging.getLogger(__name__)
 
+_retry = with_retry(max_retries=3, base_delay=5.0, give_up_on=(ScholarBlockedError,))
 
-@with_retry(max_retries=3, base_delay=5.0)
+
+@_retry
 def fetch_author(scholar_id: str) -> dict[str, Any]:
     """Fetch author profile by Scholar ID. Raises if not found."""
-    author = scholarly.search_author_id(scholar_id)
+    with detect_block_pages():
+        author = scholarly.search_author_id(scholar_id)
     if not author:
         raise ValueError(f"Author not found: {scholar_id}")
     return author
 
 
-@with_retry(max_retries=3, base_delay=5.0)
+@_retry
 def fill_author(author: dict[str, Any]) -> dict[str, Any]:
     """Fill author details (publications, citations, etc.)."""
-    return scholarly.fill(author)
+    with detect_block_pages():
+        return scholarly.fill(author)
 
 
 def fetch_profile(scholar_id: str) -> dict[str, Any]:
@@ -43,13 +48,15 @@ _COAUTHOR_SECTIONS = ("basics", "indices", "counts", "public_access")
 
 
 # scholarly.fill mutates its argument, even when it then fails, so each attempt gets a copy.
-@with_retry(max_retries=3, base_delay=5.0)
+@_retry
 def fill_coauthor(coauthor: dict[str, Any]) -> dict[str, Any]:
     """Return a filled copy of a single coauthor."""
-    return scholarly.fill(copy.deepcopy(coauthor), sections=list(_COAUTHOR_SECTIONS))
+    with detect_block_pages():
+        return scholarly.fill(copy.deepcopy(coauthor), sections=list(_COAUTHOR_SECTIONS))
 
 
-@with_retry(max_retries=3, base_delay=5.0)
+@_retry
 def fill_publication(pub: dict[str, Any]) -> dict[str, Any]:
     """Return a filled copy of a single publication."""
-    return scholarly.fill(copy.deepcopy(pub))
+    with detect_block_pages():
+        return scholarly.fill(copy.deepcopy(pub))
