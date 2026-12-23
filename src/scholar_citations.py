@@ -22,6 +22,7 @@ from bs4 import BeautifulSoup
 from .altmetric import fetch_altmetric_details
 from .crossref import (
     CrossrefResponse,
+    CrossrefUnavailableError,
     crossref_response_from_message,
     get_crossref_works_response,
 )
@@ -81,6 +82,9 @@ FETCH_RESULT_AUTHOR_NOT_ALLOWED = "author_not_allowed"
 FETCH_RESULT_NOT_FOUND = "not_found"
 FETCH_RESULT_BLOCKED = "blocked"
 FETCH_RESULT_ERROR = "error"
+
+_NO_CROSSREF_METADATA = "Crossref returned no metadata (API error or DOI not found)"
+_CROSSREF_UNAVAILABLE_WARNING = "Crossref request failed; showing previously cached data"
 CACHE_DIR = os.environ.get("DOI_METRICS_CACHE_DIR", "")
 if not CACHE_DIR:
     base = os.environ.get("CACHE_DIR", "cache")
@@ -517,26 +521,48 @@ def _last_fetch_from_cache(cached: dict, doi: str, prefix: str) -> str | None:
         return None
 
 
+def _has_crossref_data(cached: dict | None) -> bool:
+    """True if a Crossref cache entry holds a successful response, expired or not."""
+    return bool(cached and cached.get("found") and cached.get("data"))
+
+
+def _request_crossref(doi: str, force_refresh: bool) -> dict | None:
+    """
+    Return a usable Crossref works response, or None if Crossref does not have the DOI.
+    Raises CrossrefUnavailableError for anything else, so callers keep cached data.
+    """
+    raw = get_crossref_works_response(doi, force_refresh=force_refresh)
+    if raw is not None and (raw.get("status") != "ok" or not raw.get("message")):
+        raise CrossrefUnavailableError("Crossref returned no data or non-OK status")
+    return raw
+
+
 def get_crossref_metadata_cached(doi: str, force_refresh: bool = False) -> CrossrefResponse | None:
     """
     Get Crossref metadata (authors, title, etc.) for a DOI using the shared 1-month file cache.
     Used by Altmetric and Google Scholar so they reuse the same Crossref data as the /crossref
     endpoint instead of hitting the API separately. On cache miss, fetches from API and writes cache.
+    If Crossref is unavailable, returns previously cached metadata even when expired, and raises
+    CrossrefUnavailableError when there is none.
     """
     doi = normalize_doi(doi)
     cached, expired = _read_cache(doi, "crossref")
     if not force_refresh and cached is not None and not expired:
-        if cached.get("found") and cached.get("data"):
-            message = (cached.get("data") or {}).get("message")
+        if _has_crossref_data(cached):
+            message = cached["data"].get("message")
             if message:
                 return crossref_response_from_message(message)
-        return None  # Cached "not found" or no message
+        # A cached failed request says nothing about the DOI, so ask again
+        if cached.get("last_fetched_result") != FETCH_RESULT_ERROR:
+            return None
 
-    raw = get_crossref_works_response(doi, force_refresh=force_refresh)
-    if not raw or raw.get("status") != "ok":
-        return None
-    message = raw.get("message")
-    if not message:
+    try:
+        raw = _request_crossref(doi, force_refresh)
+    except CrossrefUnavailableError:
+        if _has_crossref_data(cached):
+            return crossref_response_from_message(cached["data"].get("message"))
+        raise
+    if raw is None:
         return None
     _write_cache(
         doi,
@@ -544,7 +570,15 @@ def get_crossref_metadata_cached(doi: str, force_refresh: bool = False) -> Cross
         {"found": True, "data": raw, "last_fetched_result": FETCH_RESULT_SUCCESS},
         cache_seconds=CACHE_SECONDS_CROSSREF,
     )
-    return crossref_response_from_message(message)
+    return crossref_response_from_message(raw["message"])
+
+
+def _recheck_crossref(doi: str) -> CrossrefResponse | None:
+    """Re-read metadata for a cached allowlist rejection; an outage leaves the rejection."""
+    try:
+        return get_crossref_metadata_cached(doi)
+    except CrossrefUnavailableError:
+        return None
 
 
 @dataclass
@@ -559,6 +593,43 @@ class AltmetricResult:
     error_reason: str | None = None  # When found=False: why (for API JSON)
 
 
+def _altmetric_without_crossref(doi: str, cached: dict | None) -> AltmetricResult:
+    """Keep previous Altmetric data when authors cannot be checked; never cache a rejection."""
+    now_iso = datetime.now().isoformat()
+    if not cached or not cached.get("found"):
+        return AltmetricResult(
+            doi=doi,
+            score=None,
+            found=False,
+            last_fetch=now_iso,
+            last_fetched_result=FETCH_RESULT_ERROR,
+            error_reason=_NO_CROSSREF_METADATA,
+        )
+    _write_cache(
+        doi,
+        "altmetric",
+        {
+            "found": True,
+            "score": cached.get("score"),
+            "details": cached.get("details"),
+            # Makes the revalidation script retry on its next run
+            "warning": _CROSSREF_UNAVAILABLE_WARNING,
+            "last_fetched_result": FETCH_RESULT_ERROR,
+        },
+        cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
+        previous_cached=cached,
+    )
+    return AltmetricResult(
+        doi=doi,
+        score=cached.get("score"),
+        found=True,
+        details=cached.get("details"),
+        last_fetch=now_iso,
+        last_successful_fetch=cached.get("last_successful_fetch"),
+        last_fetched_result=FETCH_RESULT_ERROR,
+    )
+
+
 def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricResult:
     """
     Fetch Altmetric data for a DOI. Cached for 2 weeks.
@@ -571,7 +642,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
     if not force_refresh and cached is not None and not expired:
         # If we have a cached 401, re-check Crossref; author may have been added or cache was stale
         if cached.get("found") is False and cached.get("error_reason") == "Author not in allowlist":
-            crossref_recheck = get_crossref_metadata_cached(doi, force_refresh=False)
+            crossref_recheck = _recheck_crossref(doi)
             if crossref_recheck and _authors_contain_allowed(
                 crossref_recheck.authors, crossref_recheck.author_families
             ):
@@ -601,10 +672,13 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
             )
 
     # Crossref (from shared 1-month cache): verify allowed author before fetching
-    crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh)
+    try:
+        crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh)
+    except CrossrefUnavailableError:
+        return _altmetric_without_crossref(doi, cached)
     if not crossref or not _authors_contain_allowed(crossref.authors, crossref.author_families):
         if not crossref:
-            reason = "Crossref returned no metadata (API error or DOI not found)"
+            reason = _NO_CROSSREF_METADATA
             logger.warning("Altmetric 401 for DOI %s: %s", doi, reason)
         else:
             reason = "Author not in allowlist"
@@ -681,6 +755,41 @@ class ScholarCitationsResult:
     warning: str | None = None  # When found=True but citations=None: e.g. Scholar blocked
 
 
+def _scholar_without_crossref(doi: str, cached: dict | None) -> ScholarCitationsResult:
+    """Keep the previous citation count when authors cannot be checked; never cache a rejection."""
+    now_iso = datetime.now().isoformat()
+    if not cached or not cached.get("found"):
+        return ScholarCitationsResult(
+            doi=doi,
+            citations=None,
+            found=False,
+            last_fetch=now_iso,
+            last_fetched_result=FETCH_RESULT_ERROR,
+            error_reason=_NO_CROSSREF_METADATA,
+        )
+    _write_cache(
+        doi,
+        "scholar",
+        {
+            "found": True,
+            "citations": cached.get("citations"),
+            "warning": _CROSSREF_UNAVAILABLE_WARNING,
+            "last_fetched_result": FETCH_RESULT_ERROR,
+        },
+        cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
+        previous_cached=cached,
+    )
+    return ScholarCitationsResult(
+        doi=doi,
+        citations=cached.get("citations"),
+        found=True,
+        last_fetch=now_iso,
+        last_successful_fetch=cached.get("last_successful_fetch"),
+        last_fetched_result=FETCH_RESULT_ERROR,
+        warning=_CROSSREF_UNAVAILABLE_WARNING,
+    )
+
+
 def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> ScholarCitationsResult:
     """
     Fetch Google Scholar citation count for a DOI. Cached for 2 weeks.
@@ -697,7 +806,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
             and cached.get("error_reason")
             and "allowlist" in (cached.get("error_reason") or "")
         ):
-            crossref_recheck = get_crossref_metadata_cached(doi, force_refresh=False)
+            crossref_recheck = _recheck_crossref(doi)
             if crossref_recheck and _authors_contain_allowed(
                 crossref_recheck.authors, crossref_recheck.author_families
             ):
@@ -726,10 +835,13 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
             )
 
     # Crossref (from shared 1-month cache): verify allowed author and get title for fallback
-    crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh)
+    try:
+        crossref = get_crossref_metadata_cached(doi, force_refresh=force_refresh)
+    except CrossrefUnavailableError:
+        return _scholar_without_crossref(doi, cached)
     if not crossref or not _authors_contain_allowed(crossref.authors, crossref.author_families):
         if not crossref:
-            reason = "Crossref returned no metadata (API error or DOI not found)"
+            reason = _NO_CROSSREF_METADATA
             logger.warning("Google Scholar 401 for DOI %s: %s", doi, reason)
         else:
             reason = "Author not in allowlist (Rummer, Bergseth, or Wu required)"
@@ -783,7 +895,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
                     {
                         "found": True,
                         "citations": cached.get("citations"),
-                        "warning": cached.get("warning") or warning,
+                        "warning": warning,
                         "last_fetched_result": FETCH_RESULT_BLOCKED,
                     },
                     cache_seconds=CACHE_SECONDS_BLOCKED_OR_WARNING,
@@ -796,7 +908,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
                     last_fetch=now_iso,
                     last_successful_fetch=cached.get("last_successful_fetch"),
                     last_fetched_result=FETCH_RESULT_BLOCKED,
-                    warning=cached.get("warning") or warning,
+                    warning=warning,
                 )
             _write_cache(
                 doi,
@@ -916,13 +1028,34 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
             error_reason=cached.get("error_reason"),
         )
 
-    raw = get_crossref_works_response(doi, force_refresh=force_refresh)
     now_iso = datetime.now().isoformat()
-    if not raw or raw.get("status") != "ok":
-        reason = "Crossref API returned no data or non-OK status"
-        if not raw:
-            reason = "Crossref API error or DOI not found"
-        result_code = FETCH_RESULT_ERROR if not raw else FETCH_RESULT_NOT_FOUND
+    try:
+        raw = _request_crossref(doi, force_refresh)
+        result_code = FETCH_RESULT_NOT_FOUND
+        cache_seconds = CACHE_SECONDS_CROSSREF
+    except CrossrefUnavailableError:
+        raw = None
+        result_code = FETCH_RESULT_ERROR
+        cache_seconds = CACHE_SECONDS_BLOCKED_OR_WARNING
+        if _has_crossref_data(cached):
+            _write_cache(
+                doi,
+                "crossref",
+                {"found": True, "data": cached["data"], "last_fetched_result": result_code},
+                cache_seconds=cache_seconds,
+                previous_cached=cached,
+            )
+            return CrossrefResult(
+                doi=doi,
+                found=True,
+                data=cached["data"],
+                last_fetch=now_iso,
+                last_successful_fetch=cached.get("last_successful_fetch"),
+                last_fetched_result=result_code,
+            )
+
+    if raw is None:
+        reason = "Crossref API error or DOI not found"
         _write_cache(
             doi,
             "crossref",
@@ -932,8 +1065,8 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
                 "error_reason": reason,
                 "last_fetched_result": result_code,
             },
-            cache_seconds=CACHE_SECONDS_CROSSREF,
-            previous_cached=cached if cached is not None else None,
+            cache_seconds=cache_seconds,
+            previous_cached=cached,
         )
         return CrossrefResult(
             doi=doi,
