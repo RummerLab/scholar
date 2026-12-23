@@ -26,6 +26,27 @@ from .path_safety import safe_path_under
 
 logger = logging.getLogger(__name__)
 
+
+def _is_cacheable(response: requests.Response) -> bool:
+    """
+    False for a success response whose body can't be used, such as a maintenance page.
+
+    requests-cache also applies this to cache hits and deletes a rejected entry, so
+    error statuses (never stored anyway) must pass or a failed forced refresh would
+    delete the good response already cached.
+    """
+    if not response.ok or response.is_redirect:
+        return True
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict) or body.get("status") != "ok":
+        return False
+    message = body.get("message")
+    return isinstance(message, dict) and bool(message)
+
+
 # Cache Crossref HTTP responses for 1 month
 _CACHE_ROOT = os.path.abspath(os.environ.get("CACHE_DIR", "cache"))
 _CROSSREF_CACHE_DB = os.path.join(_CACHE_ROOT, "http_cache_crossref")
@@ -36,6 +57,7 @@ _crossref_session = requests_cache.CachedSession(
     expire_after=timedelta(days=30),
     allowable_methods=("GET",),
     allowable_codes=(200, 203, 300, 301),
+    filter_fn=_is_cacheable,
 )
 
 USER_AGENT = (
