@@ -7,6 +7,10 @@ updates:
     schedule:
       interval: 'monthly'
     target-branch: 'main'
+    ignore:
+      # scholarly imports modules that bibtexparser 2 removed.
+      - dependency-name: 'bibtexparser'
+        update-types: ['version-update:semver-major']
     groups:
       minor-and-patch:
         update-types: ['minor', 'patch']
