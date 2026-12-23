@@ -332,7 +332,10 @@ def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict |
             if resp.status_code in _NOT_FOUND_STATUSES:
                 return None
             raise CrossrefUnavailableError(f"HTTP {resp.status_code}")
-        return resp.json()
+        body = resp.json()
+        if not isinstance(body, dict):
+            raise ValueError("response is not a JSON object")
+        return body
     except (requests.RequestException, ValueError) as e:
         if doi not in _logged_failures:
             logger.warning("Failed to fetch Crossref works for DOI %s: %s", doi, e)

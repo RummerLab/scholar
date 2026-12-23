@@ -259,3 +259,28 @@ def test_crossref_outage_does_not_report_an_older_scholar_block(monkeypatch):
 
     assert result.citations == 7
     assert "blocked" not in result.warning
+
+
+NON_OBJECT_BODIES = ['["x"]', '"x"', "1", "null"]
+
+
+@pytest.mark.parametrize("body", NON_OBJECT_BODIES)
+def test_non_object_body_is_unavailable(monkeypatch, body):
+    _http(monkeypatch, body=body)
+
+    with pytest.raises(cr.CrossrefUnavailableError):
+        cr.get_crossref_works_response(DOI)
+    assert cr.fetch_crossref_details(DOI) is None
+
+
+@pytest.mark.parametrize("body", NON_OBJECT_BODIES)
+def test_non_object_body_keeps_cached_data(monkeypatch, body):
+    _seed_crossref(expired=True)
+    _http(monkeypatch, body=body)
+
+    result = sc.fetch_crossref_for_api(DOI)
+
+    assert result.found
+    assert result.data == RAW
+    assert result.last_fetched_result == sc.FETCH_RESULT_ERROR
+    assert _entry("crossref")["data"] == RAW
