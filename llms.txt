@@ -1,0 +1,37 @@
+# RummerLab Scholar API
+
+> Read-only JSON API at https://api.rummerlab.com with Google Scholar profiles, publications and DOI metrics for RummerLab, led by Professor Jodie L. Rummer at James Cook University. News, media coverage and lab information are served by the main site, https://rummerlab.com.
+
+No API key is needed. Responses are JSON unless noted.
+
+## Scholar data
+- [Scholar IDs](https://api.rummerlab.com/scholars): IDs with data available; start here
+- [Profile](https://api.rummerlab.com/scholar/ynWS968AAAAJ/gscholar): Professor Rummer's affiliation, citation totals, citations per year and co-authors; add `?include_publications=1` to include publications
+- [Publications](https://api.rummerlab.com/scholar/ynWS968AAAAJ/publications?limit=50&offset=0): paginated publication list (`limit` up to 200; `total` gives the full count)
+- `GET https://api.rummerlab.com/scholar/{id}`: everything for one scholar (large); `?parts=profile` or `?parts=publications` narrows it
+
+## DOI metrics
+Replace `{doi}` with a DOI such as `10.1111/nyas.70460`.
+- `GET https://api.rummerlab.com/altmetric/{doi}`: Altmetric score and attention counts
+- `GET https://api.rummerlab.com/google-citations/{doi}`: Google Scholar citation count
+- `GET https://api.rummerlab.com/crossref/{doi}`: Crossref metadata (404 if not found)
+
+The Altmetric and citation routes answer 401 when a publication is not found or has no Rummer, Bergseth or Wu among its authors. No credentials will change that.
+
+## News and media
+- [Media catalogue](https://rummerlab.com/api/media): news, interviews and press coverage as JSON; optional `?site=rummerlab|jodierummer|physioshark`, `limit`, `offset`
+- [Media page](https://rummerlab.com/media): the same coverage for people
+- [Blog](https://rummerlab.com/blog): lab news and research stories
+- [Podcast](https://rummerlab.com/podcast): Athletes of the Reef episodes and show notes
+
+## Lab information
+- [rummerlab.com llms.txt](https://rummerlab.com/llms.txt): full guide to the lab website, its pages and its APIs
+- [Featured papers](https://rummerlab.com/api/papers/featured?limit=5): newest featured papers as JSON
+- [All papers](https://rummerlab.com/api/papers): publication list with PDF links
+- [Publications RSS](https://rummerlab.com/publications/feed.xml): feed of all papers
+
+## Optional
+- [humans.txt](https://api.rummerlab.com/humans.txt): people behind this API
+- [Dr. Jodie Rummer](https://jodierummer.com/): personal site
+- [Physioshark Project](https://physioshark.org/): research on reef sharks in French Polynesia
+- [Source code](https://github.com/RummerLab/scholar): this API on GitHub

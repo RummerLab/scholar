@@ -62,6 +62,17 @@ def test_humans_txt_serves_project_credits(client, monkeypatch, tmp_path):
     assert head.content_length == len(response.data)
 
 
+def test_llms_txt_serves_agent_guide(client, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    response = client.get("/llms.txt")
+    assert response.status_code == 200
+    assert response.mimetype == "text/plain"
+    text = response.get_data(as_text=True)
+    assert text.startswith("# RummerLab Scholar API")
+    assert "https://rummerlab.com/api/media" in text
+    assert "Allow: /llms.txt" in client.get("/robots.txt").get_data(as_text=True)
+
+
 def test_scholar_listing(client):
     assert client.get("/scholars").json == {"scholars": sorted(s[0] for s in SCHOLARS)}
 

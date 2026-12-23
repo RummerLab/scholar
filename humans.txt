@@ -1,8 +1,14 @@
 /* TEAM */
 Project: RummerLab Scholar
 Creator: Luen Warneke
+Site: https://github.com/Luen
+From: Australia
 Maintainers and contributors: https://github.com/RummerLab/scholar/graphs/contributors
-Source: https://github.com/RummerLab/scholar
+
+Lab lead: Professor Jodie L. Rummer
+Site: https://jodierummer.com/
+Affiliation: James Cook University / RummerLab
+Location: Townsville, Australia
 
 /* THANKS */
 The open-source communities behind Python, Flask, scholarly, gspread,
@@ -10,5 +16,8 @@ Scrapling, Playwright, and the project's other dependencies.
 
 /* SITE */
 Purpose: Google Scholar data scraper and Flask API for RummerLab.
+Website: https://rummerlab.com/
+For AI agents: https://api.rummerlab.com/llms.txt
 Technology: Python, Flask, Gunicorn, Docker.
+Source: https://github.com/RummerLab/scholar
 Language: English
