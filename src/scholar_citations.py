@@ -6,7 +6,6 @@ Rummer, Bergseth, or Wu are authors; returns 401 if not. No page-content
 author check after fetching.
 """
 
-import html
 import json
 import logging
 import os
@@ -28,7 +27,7 @@ from .crossref import (
     crossref_response_from_message,
     get_crossref_works_response,
 )
-from .doi_utils import normalize_doi
+from .doi_utils import normalize_doi, plain_title, title_key, titles_match
 from .path_safety import safe_path_under
 from .proxy_config import get_request_proxy_chain, get_request_proxy_chain_summary
 
@@ -46,25 +45,6 @@ except ImportError:
 _scholar_session = _OriginalSession()
 _scholar_session.mount("https://", requests.adapters.HTTPAdapter(max_retries=0))
 _scholar_session.mount("http://", requests.adapters.HTTPAdapter(max_retries=0))
-
-
-def _invalidate_scholar_url_from_http_cache(url: str) -> None:
-    """Remove this Scholar URL from the global HTTP cache so the next request is fresh."""
-    try:
-        import requests_cache
-
-        if not requests_cache.is_installed():
-            return
-        cache = requests_cache.get_cache()
-        if cache is None:
-            return
-        from requests import Request
-
-        key = requests_cache.create_key(Request("GET", url))
-        cache.delete(key)
-        logger.debug("Invalidated HTTP cache entry for Scholar URL (blocked response)")
-    except Exception:  # noqa: S110
-        pass
 
 
 USER_AGENT = (
@@ -408,36 +388,8 @@ def _write_cache(
     return data["fetched_at"]
 
 
-# Shortest title, in letters and digits, that may match on only part of another
-_MIN_PARTIAL_TITLE = 20
-_MARKUP_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 # Scholar's labels before a title, such as [PDF][PDF] or [CITATION][C]
 _TITLE_LABELS_RE = re.compile(r"^(?:\s*\[[^\]]{1,12}\])+")
-_SUBTITLE_RE = re.compile(r":|\s[-–—]\s|—")
-
-
-def _plain_title(title: str) -> str:
-    """Title without markup or entities; Crossref titles can contain both."""
-    return " ".join(_MARKUP_RE.sub("", html.unescape(title)).split())
-
-
-def _title_key(title: str) -> str:
-    """Letters and digits only, so case, punctuation, spacing and accents do not matter."""
-    decomposed = unicodedata.normalize("NFKD", title).casefold()
-    return "".join(c for c in decomposed if c.isalnum())
-
-
-def _titles_partially_match(expected: str, found: str) -> bool:
-    """True if ``found`` is ``expected`` cut short by Scholar, or one of them lacks a subtitle."""
-    truncated = found.endswith(("…", "..."))
-    expected_key, found_key = _title_key(expected), _title_key(found)
-    if truncated:
-        return len(found_key) >= _MIN_PARTIAL_TITLE and expected_key.startswith(found_key)
-    for short, full in ((expected, found), (found, expected)):
-        head = _title_key(_SUBTITLE_RE.split(full, maxsplit=1)[0])
-        if len(head) >= _MIN_PARTIAL_TITLE and head == _title_key(short):
-            return True
-    return False
 
 
 def _cited_by_count(result: Tag) -> int:
@@ -447,6 +399,23 @@ def _cited_by_count(result: Tag) -> int:
         if m:
             return int(m.group(1))
     return 0
+
+
+def _matching_result(results: list[tuple[str, Tag]], title: str) -> Tag | None:
+    """
+    The result for the article called ``title``. An exact title wins; otherwise the
+    shortened or subtitled matches must all carry one title, so none is picked by guess.
+    """
+    expected = _TITLE_LABELS_RE.sub("", plain_title(title)).strip()
+    wanted = title_key(expected)
+    if wanted:
+        for found, result in results:
+            if title_key(found) == wanted:
+                return result
+    # Only Scholar cuts titles short: an ellipsis in Crossref's is part of the title
+    expected = expected.rstrip(".\u2026 ")
+    partial = [(title_key(t), r) for t, r in results if titles_match(expected, t)]
+    return partial[0][1] if len({key for key, _ in partial}) == 1 else None
 
 
 def _parse_scholar_citations(
@@ -470,11 +439,7 @@ def _parse_scholar_citations(
     if not title:
         return (_cited_by_count(results[0][1]), False) if len(results) == 1 else (None, True)
 
-    expected = _TITLE_LABELS_RE.sub("", _plain_title(title)).strip()
-    expected_key = _title_key(expected)
-    match = next((r for t, r in results if _title_key(t) == expected_key), None) or next(
-        (r for t, r in results if _titles_partially_match(expected, t)), None
-    )
+    match = _matching_result(results, title)
     return (None, True) if match is None else (_cited_by_count(match), False)
 
 
@@ -509,7 +474,6 @@ def _scholar_search(
         resp.status_code,
         (resp.text or "").strip()[:500],
     )
-    _invalidate_scholar_url_from_http_cache(resp.url or url)
     return None
 
 
@@ -1030,22 +994,13 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
         "Referer": "https://scholar.google.com/",
     }
 
-    title = _plain_title(crossref.title or "") or None
+    title = plain_title(crossref.title or "") or None
     blocked = "Google Scholar blocked requests on all proxies (CAPTCHA/IP block)"
-    try:
-        # 1. Search by DOI (try each proxy in turn if one is offline or blocked)
-        result = _scholar_search_with_proxy_retries(doi, headers, title)
-        # 2. If the article was not among the DOI results, search by publication title
-        if result is not None and result[0] is None and title:
-            result = _scholar_search_with_proxy_retries(title, headers, title)
-    except requests.RequestException as e:
-        logger.warning("Failed to scrape Google Scholar citations for DOI %s: %s", doi, e)
-        return _keep_previous_scholar(
-            doi,
-            cached,
-            FETCH_RESULT_ERROR,
-            "Google Scholar request failed (network or proxy error)",
-        )
+    # 1. Search by DOI (try each proxy in turn if one is offline or blocked)
+    result = _scholar_search_with_proxy_retries(doi, headers, title)
+    # 2. If the article was not among the DOI results, search by publication title
+    if result is not None and result[0] is None and title:
+        result = _scholar_search_with_proxy_retries(title, headers, title)
 
     if result is None:
         # Scholar blocked on all proxies; Crossref already passed so found=True
