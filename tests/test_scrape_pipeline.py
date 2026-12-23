@@ -15,8 +15,8 @@ import requests
 from scholarly import _navigator as scholarly_navigator
 
 import main
-from src import doi as doi_module
 from src import crossref_details, doi_resolver, journal_impact_factor, scholar_fetcher, serve
+from src import doi as doi_module
 from src.config import Config
 from src.doi_resolver import resolve_doi_for_publication
 from src.excluded_dois import EXCLUDED_FILENAME, add_exclusions, load_exclusions
