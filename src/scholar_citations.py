@@ -338,7 +338,8 @@ def list_cached_successful_dois_older_than(seconds: int) -> set[str]:
         doi = _normalized_doi_from_cache_data(data)
         if not data.get("found") or not doi or data.get("warning"):
             continue
-        fetched_dt = scholar_fetched_at(doi)
+        # A file with a legacy name counts only until the DOI has one under the current name
+        fetched_dt = scholar_fetched_at(doi) or _fetched_at(data, p)
         if fetched_dt is None:
             continue
         if _now_for_comparison(fetched_dt).timestamp() - fetched_dt.timestamp() >= seconds:
@@ -351,8 +352,18 @@ def scholar_fetched_at(doi: str) -> datetime | None:
     p = _doi_metrics_cache_file(doi, "scholar")
     if p is None or not p.is_file():
         return None
-    data = _read_cache_json_object(p) or {}
-    return _parse_cache_datetime(_last_fetch_from_cache(data, doi, "scholar"))
+    return _fetched_at(_read_cache_json_object(p) or {}, p)
+
+
+def _fetched_at(data: dict, path: Path) -> datetime | None:
+    """When a cache file was written: its fetched_at field if present, else its mtime."""
+    fetched = _parse_cache_datetime(data.get("fetched_at"))
+    if fetched is not None:
+        return fetched
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return None
 
 
 def _write_cache(
@@ -482,12 +493,15 @@ def _scholar_search(
             "Google Scholar search failed (%s) for query: %.60s", resp.status_code, query
         )
         return None
-    if _is_blocked_response(resp.text, resp.url or url):
-        logger.warning("Google Scholar appears to be blocking requests (CAPTCHA/IP block)")
-    else:
+    final_url = resp.url or url
+    # A recognised page is a result even if its scripts mention captcha
+    if "scholar.google.com" in final_url:
         result = _parse_scholar_citations(BeautifulSoup(resp.text, "html.parser"), title)
         if result is not None:
             return result
+    if _is_blocked_response(resp.text, final_url):
+        logger.warning("Google Scholar appears to be blocking requests (CAPTCHA/IP block)")
+    else:
         logger.warning("Google Scholar returned an unrecognised page (e.g. consent wall)")
     logger.debug(
         "Unusable response: url=%s status=%s body_snippet=%.500s",

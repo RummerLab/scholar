@@ -182,3 +182,11 @@ def test_several_results_without_a_crossref_title_are_not_guessed(monkeypatch):
     _pages(monkeypatch, _result("One", 4) + _result("Two", 5))
 
     assert _fetch().citations is None
+
+
+def test_result_page_with_captcha_scripts_is_not_a_block(monkeypatch):
+    _pages(monkeypatch, "<script>var recaptcha;</script>" + _result(TITLE))
+
+    result = _fetch()
+
+    assert (result.citations, result.last_fetched_result) == (0, sc.FETCH_RESULT_SUCCESS)
