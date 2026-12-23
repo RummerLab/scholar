@@ -201,20 +201,37 @@ def _doi_from_cache_file_or_name(path: Path, name: str, expected_prefix: str) ->
     return _doi_from_cache_filename(name, expected_prefix)
 
 
+_NAME_TOKEN_RE = re.compile(r"[^\W\d_]+(?:[-\u2010'’][^\W\d_]+)*")
+_NAME_SUFFIXES = frozenset({"jr", "sr", "phd"})
+_ALLOWED_SURNAMES = frozenset(a.casefold() for a in ALLOWED_AUTHORS)
+
+
+def _is_initials(token: str) -> bool:
+    """True for "J" or "JL" as in "Rummer JL"; an all-capitals allowed surname is not."""
+    return len(token) <= 3 and token.isupper() and token.casefold() not in _ALLOWED_SURNAMES
+
+
+def _has_allowed_surname(name: str) -> bool:
+    """
+    True if the surname in ``name`` is exactly an allowed one, or has it as a hyphenated part.
+    The surname is the last word before a comma or before trailing initials and suffixes.
+    """
+    # NFC keeps an accented letter in one piece, so "Wü" is not read as "Wu"
+    tokens = _NAME_TOKEN_RE.findall(unicodedata.normalize("NFC", name).split(",")[0])
+    while len(tokens) > 1 and (_is_initials(tokens[-1]) or tokens[-1].casefold() in _NAME_SUFFIXES):
+        tokens.pop()
+    if not tokens:
+        return False
+    return not _ALLOWED_SURNAMES.isdisjoint(re.split(r"[-\u2010]", tokens[-1].casefold()))
+
+
 def _authors_contain_allowed(
     authors: list[str] | None,
     author_families: list[str] | None = None,
 ) -> bool:
-    """Return True if any author family name is Rummer, Bergseth, or Wu (or contained in full names)."""
-    # Prefer explicit family names from Crossref (e.g. "Wu" from author[].family)
-    if author_families:
-        combined_families = " ".join(author_families).lower()
-        if any(a.lower() in combined_families for a in ALLOWED_AUTHORS):
-            return True
-    if not authors:
-        return False
-    combined = " ".join(authors).lower()
-    return any(a.lower() in combined for a in ALLOWED_AUTHORS)
+    """Return True if any author's surname is Rummer, Bergseth, or Wu."""
+    # Crossref family names are surnames already; full names are parsed
+    return any(map(_has_allowed_surname, [*(author_families or []), *(authors or [])]))
 
 
 def _read_cache(doi: str, prefix: str) -> tuple[dict | None, bool]:
@@ -225,6 +242,9 @@ def _read_cache(doi: str, prefix: str) -> tuple[dict | None, bool]:
     try:
         data = _read_cache_json_object(p)
         if data is None:
+            return None, True
+        # Different DOIs can share a filename (a/b and a_b); older entries have no doi
+        if _normalized_doi_from_cache_data(data) not in (None, normalize_doi(doi)):
             return None, True
         exp_dt = _parse_cache_datetime(data.get("expires_at"))
         if exp_dt is None:
@@ -342,9 +362,9 @@ def _write_cache(
     *,
     cache_seconds: int | None = None,
     previous_cached: dict | None = None,
-) -> None:
+) -> str:
     """
-    Write cache entry. value should include last_fetched_result.
+    Write cache entry and return its fetched_at. value should include last_fetched_result.
     When last_fetched_result != success, last_successful_fetch is preserved from previous_cached.
     """
     doi_key = normalize_doi(doi)
@@ -368,12 +388,13 @@ def _write_cache(
         logger.warning(
             "Refusing to write DOI metrics cache (invalid doi/prefix): %s %s", doi_key, prefix
         )
-        return
+        return data["fetched_at"]
     try:
         with p.open("w", encoding="utf-8") as f:
             json.dump(data, f)
     except OSError as e:
         logger.warning("Failed to write DOI metrics cache: %s", e)
+    return data["fetched_at"]
 
 
 # Shortest title, in letters and digits, that may match on only part of another
@@ -671,7 +692,7 @@ def _keep_previous_altmetric(
             if details.get(field) is None:
                 details[field] = old.get(field)
         score = details["score"]
-    _write_cache(
+    fetched_at = _write_cache(
         doi,
         "altmetric",
         {
@@ -691,7 +712,7 @@ def _keep_previous_altmetric(
         score=score,
         found=True,
         details=details,
-        last_fetch=datetime.now().isoformat(),
+        last_fetch=fetched_at,
         last_successful_fetch=previous.get("last_successful_fetch") if previous else None,
         last_fetched_result=FETCH_RESULT_ERROR,
     )
@@ -771,9 +792,8 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
                 reason,
                 (crossref.authors or [])[:10],
             )
-        now_iso = datetime.now().isoformat()
         result_code = FETCH_RESULT_AUTHOR_NOT_ALLOWED if crossref else FETCH_RESULT_NOT_FOUND
-        _write_cache(
+        fetched_at = _write_cache(
             doi,
             "altmetric",
             {
@@ -790,7 +810,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
             score=None,
             found=False,
             details=None,
-            last_fetch=now_iso,
+            last_fetch=fetched_at,
             last_fetched_result=result_code,
             error_reason=reason,
         )
@@ -813,8 +833,7 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
     else:
         details_dict = {"doi": doi, "score": None}
         score = None
-    now_iso = datetime.now().isoformat()
-    _write_cache(
+    fetched_at = _write_cache(
         doi,
         "altmetric",
         {
@@ -829,8 +848,8 @@ def fetch_altmetric_score(doi: str, force_refresh: bool = False) -> AltmetricRes
         score=score,
         found=True,
         details=details_dict,
-        last_fetch=now_iso,
-        last_successful_fetch=now_iso,
+        last_fetch=fetched_at,
+        last_successful_fetch=fetched_at,
         last_fetched_result=FETCH_RESULT_SUCCESS,
     )
 
@@ -867,7 +886,7 @@ def _keep_previous_scholar(
     }
     if warning:
         value["warning"] = warning
-    _write_cache(
+    fetched_at = _write_cache(
         doi,
         "scholar",
         value,
@@ -878,7 +897,7 @@ def _keep_previous_scholar(
         doi=doi,
         citations=value["citations"],
         found=True,
-        last_fetch=datetime.now().isoformat(),
+        last_fetch=fetched_at,
         last_successful_fetch=cached.get("last_successful_fetch") if cached else None,
         last_fetched_result=result_code,
         warning=warning,
@@ -960,9 +979,8 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
                 reason,
                 (crossref.authors or [])[:10],
             )
-        now_iso = datetime.now().isoformat()
         result_code = FETCH_RESULT_AUTHOR_NOT_ALLOWED if crossref else FETCH_RESULT_NOT_FOUND
-        _write_cache(
+        fetched_at = _write_cache(
             doi,
             "scholar",
             {
@@ -977,7 +995,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
             doi=doi,
             citations=None,
             found=False,
-            last_fetch=now_iso,
+            last_fetch=fetched_at,
             last_fetched_result=result_code,
             error_reason=reason,
         )
@@ -1014,9 +1032,7 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
         # Scholar does not list it: keep any earlier count, with no warning to retry daily
         logger.info("Google Scholar has no matching result for DOI %s", doi)
         return _keep_previous_scholar(doi, cached, FETCH_RESULT_NOT_FOUND)
-
-    now_iso = datetime.now().isoformat()
-    _write_cache(
+    fetched_at = _write_cache(
         doi,
         "scholar",
         {"found": True, "citations": citations, "last_fetched_result": FETCH_RESULT_SUCCESS},
@@ -1025,8 +1041,8 @@ def fetch_google_scholar_citations(doi: str, force_refresh: bool = False) -> Sch
         doi=doi,
         citations=citations,
         found=True,
-        last_fetch=now_iso,
-        last_successful_fetch=now_iso,
+        last_fetch=fetched_at,
+        last_successful_fetch=fetched_at,
         last_fetched_result=FETCH_RESULT_SUCCESS,
     )
 
@@ -1061,8 +1077,6 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
             last_fetched_result=cached.get("last_fetched_result"),
             error_reason=cached.get("error_reason"),
         )
-
-    now_iso = datetime.now().isoformat()
     try:
         raw = _request_crossref(doi, force_refresh)
         result_code = FETCH_RESULT_NOT_FOUND
@@ -1072,7 +1086,7 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
         result_code = FETCH_RESULT_ERROR
         cache_seconds = CACHE_SECONDS_BLOCKED_OR_WARNING
         if _has_crossref_data(cached):
-            _write_cache(
+            fetched_at = _write_cache(
                 doi,
                 "crossref",
                 {"found": True, "data": cached["data"], "last_fetched_result": result_code},
@@ -1083,14 +1097,14 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
                 doi=doi,
                 found=True,
                 data=cached["data"],
-                last_fetch=now_iso,
+                last_fetch=fetched_at,
                 last_successful_fetch=cached.get("last_successful_fetch"),
                 last_fetched_result=result_code,
             )
 
     if raw is None:
         reason = "Crossref API error or DOI not found"
-        _write_cache(
+        fetched_at = _write_cache(
             doi,
             "crossref",
             {
@@ -1106,12 +1120,12 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
             doi=doi,
             found=False,
             data=None,
-            last_fetch=now_iso,
+            last_fetch=fetched_at,
             last_fetched_result=result_code,
             error_reason=reason,
         )
 
-    _write_cache(
+    fetched_at = _write_cache(
         doi,
         "crossref",
         {"found": True, "data": raw, "last_fetched_result": FETCH_RESULT_SUCCESS},
@@ -1121,7 +1135,7 @@ def fetch_crossref_for_api(doi: str, force_refresh: bool = False) -> CrossrefRes
         doi=doi,
         found=True,
         data=raw,
-        last_fetch=now_iso,
-        last_successful_fetch=now_iso,
+        last_fetch=fetched_at,
+        last_successful_fetch=fetched_at,
         last_fetched_result=FETCH_RESULT_SUCCESS,
     )

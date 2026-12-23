@@ -35,6 +35,7 @@ SCHOLAR_BLOCKED_ALL_PROXIES = "blocked requests on all proxies"
 
 from src.doi_utils import normalize_doi  # noqa: E402
 from src.scholar_citations import (  # noqa: E402
+    _authors_contain_allowed,
     fetch_altmetric_score,
     fetch_crossref_for_api,
     fetch_google_scholar_citations,
@@ -62,10 +63,6 @@ logging.root.addHandler(_h)
 log = logging.getLogger(__name__)
 
 
-# Only revalidate DOIs from these authors (matches Crossref allowlist; others get 401)
-REVALIDATION_AUTHOR_NAMES = ("Rummer", "Bergseth", "Wu")
-
-
 def _all_dois_from_scholar_data() -> set[str]:
     """Collect DOIs from scholar_data JSON files for Rummer, Bergseth, Wu only (others 401)."""
     from src.path_safety import safe_path_under
@@ -89,7 +86,7 @@ def _all_dois_from_scholar_data() -> set[str]:
         except (json.JSONDecodeError, OSError):
             continue
         author_name = (data.get("name") or "").strip()
-        if not any(allowed.lower() in author_name.lower() for allowed in REVALIDATION_AUTHOR_NAMES):
+        if not _authors_contain_allowed([author_name]):
             continue
         for pub in data.get("publications") or []:
             doi = (pub.get("doi") or "").strip()
