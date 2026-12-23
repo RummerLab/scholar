@@ -222,7 +222,7 @@ docker exec scholar_web python -u scripts/revalidate_doi_metrics.py
 
 To **remove DOIs from the data and cache** so they no longer appear or get refetched, run `scripts/remove_dois_from_data_and_cache.py DOI [DOI ...]` (e.g. `docker exec scholar_web python scripts/remove_dois_from_data_and_cache.py 10.1093/conphys/coab030 10.14288/1.0071389`).
 
-Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy chain is retried instead of returning a cached warning. If Scholar blocks the request or it fails, a previously cached citation count is kept. The forced lookup also refetches Crossref, and Phase 2 forces a Crossref refetch of its own. A failed Crossref refetch is not protected: it can replace cached Crossref data or a citation count with a not-found entry. Altmetric is not forced. Run manually after fixing proxies to fill in missing DOIs.
+Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy chain is retried instead of returning a cached warning. If Scholar blocks the request or it fails, a previously cached citation count is kept. The forced lookup also refetches Crossref, and Phase 2 forces a Crossref refetch of its own. If Crossref is unavailable (network error, rate limit, server error or unreadable response), previously successful Crossref data, citation counts and Altmetric data are kept, even when expired, and Crossref is asked again later; only a 404 or 410 from Crossref is treated as not found. Altmetric is not forced. Run manually after fixing proxies to fill in missing DOIs.
 
 ## Project structure
 

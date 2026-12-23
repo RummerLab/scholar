@@ -45,6 +45,9 @@ USER_AGENT = (
 CROSSREF_BASE = "https://api.crossref.org"
 CROSSREF_WORKS = f"{CROSSREF_BASE}/works"
 
+# Statuses that mean the DOI is not in Crossref; other failures may succeed on retry
+_NOT_FOUND_STATUSES = (404, 410)
+
 _logged_failures: set[str] = set()
 _crossref_title_cache: dict[str, str | None] | None = None
 
@@ -87,6 +90,10 @@ def _save_title_cache() -> None:
             json.dump(_crossref_title_cache, f, indent=2)
     except OSError:
         pass
+
+
+class CrossrefUnavailableError(Exception):
+    """Crossref could not answer, so whether the DOI exists is unknown."""
 
 
 @dataclass
@@ -251,7 +258,10 @@ def fetch_crossref_details(doi: str, force_refresh: bool = False) -> CrossrefRes
     /crossref endpoint, use get_crossref_metadata_cached() in scholar_citations instead.
     force_refresh is for dev only (e.g. ?refresh=1).
     """
-    raw = get_crossref_works_response(doi, force_refresh=force_refresh)
+    try:
+        raw = get_crossref_works_response(doi, force_refresh=force_refresh)
+    except CrossrefUnavailableError:
+        return None
     if not raw:
         return None
     message = raw.get("message")
@@ -264,7 +274,8 @@ def fetch_crossref_details(doi: str, force_refresh: bool = False) -> CrossrefRes
 def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict | None:
     """
     Fetch the raw Crossref works API response for a DOI.
-    Returns the full JSON body (status, message-type, message) or None on failure.
+    Returns the full JSON body (status, message-type, message), or None if Crossref
+    does not have the DOI. Raises CrossrefUnavailableError on any other failure.
     HTTP responses are cached by the session (30 days); force_refresh uses a direct request.
     """
     doi = normalize_doi(doi)
@@ -286,10 +297,12 @@ def get_crossref_works_response(doi: str, force_refresh: bool = False) -> dict |
                 resp.status_code,
                 resp.reason or "",
             )
-            return None
+            if resp.status_code in _NOT_FOUND_STATUSES:
+                return None
+            raise CrossrefUnavailableError(f"HTTP {resp.status_code}")
         return resp.json()
     except (requests.RequestException, ValueError) as e:
         if doi not in _logged_failures:
             logger.warning("Failed to fetch Crossref works for DOI %s: %s", doi, e)
             _logged_failures.add(doi)
-        return None
+        raise CrossrefUnavailableError(str(e)) from e
