@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .atomic_json import write_json_atomic
 from .path_safety import safe_path_under
 
 SCHEMA_VERSION = 1
@@ -29,6 +30,11 @@ def _require_author_json_path(scholar_id: str, data_dir: str) -> Path:
     if path is None:
         raise ValueError(f"Invalid scholar_id for output path: {scholar_id!r}")
     return path
+
+
+def checkpoint_path_by_id(scholar_id: str, data_dir: str) -> Path:
+    """Path of the unfinished-scrape file; not ``.json``, so the API never lists or serves it."""
+    return _require_author_json_path(scholar_id, data_dir).with_suffix(".checkpoint")
 
 
 def load_author(path: str | os.PathLike[str]) -> dict[str, Any] | None:
@@ -56,9 +62,7 @@ def save_author(
     author["schema_version"] = SCHEMA_VERSION
     if bump_last_fetched:
         author["last_fetched"] = datetime.now().isoformat()
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(author, f, indent=4)
+    write_json_atomic(path, author, indent=4)
     logger.debug("Saved author data to %s", path)
 
 
@@ -91,17 +95,3 @@ def is_fresh(last_fetched: str | None, fresh_seconds: int) -> bool:
         return 0 <= age <= fresh_seconds
     except (ValueError, TypeError):
         return False
-
-
-def get_last_successful_indices(data: dict[str, Any]) -> dict[str, int]:
-    """Extract last successful indices for resume support."""
-    return {
-        "coauthor": data.get("_last_successful_coauthor_index", -1),
-        "publication": data.get("_last_successful_publication_index", -1),
-    }
-
-
-def set_last_successful_index(author: dict[str, Any], phase: str, index: int) -> None:
-    """Store last successful index for resume support."""
-    key = f"_last_successful_{phase}_index"
-    author[key] = index

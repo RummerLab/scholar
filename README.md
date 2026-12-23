@@ -237,12 +237,16 @@ Both phases force a fresh Google Scholar lookup (`force_refresh`), so the proxy 
 - `main.py` – Full Scholar scrape with DOI enrichment and idempotency (`last_fetched`)
 - `src/scholar_fetcher.py` – Author, coauthors, publications from scholarly (with retries)
 - `src/doi_resolver.py` – DOI lookup and resolution (with retries)
-- `src/output.py` – Load/save JSON, `schema_version`, `last_fetched`, resume indices
+- `src/output.py` – Load/save JSON, `schema_version`, `last_fetched`
+- `src/publication_merge.py` – Matching the Scholar listing to stored records
+- `src/checkpoint.py` – Progress of an unfinished scrape
+- `src/atomic_json.py` – Atomic writes for the shared JSON files
+- `src/time_limit.py` – Wall-clock limit for a scrape
 - `src/config.py` – Config loaded from `.env`
 - `src/retry.py` – Retry decorator with exponential backoff
 - `src/logging_config.py` – Structured logging (text or JSON)
 
-Output JSON includes `schema_version`, `last_fetched`, and `_last_successful_*_index` for resume support.
+Output JSON includes `schema_version` and `last_fetched`.
 
 ## Development
 
@@ -353,10 +357,23 @@ The three DOI endpoints ignore `?refresh=1` and serve from cache as usual, unles
 - `CACHE_DIR` – HTTP cache directory (default: `cache`)
 - `CACHE_EXPIRE_SECONDS` – Cache expiry (default: 30 days)
 - `ALLOW_REFRESH` – Set to `1` to let `?refresh=1` bypass the cache on `/altmetric`, `/google-citations` and `/crossref` (default: off; local development only, as any caller could then force upstream fetches)
-- `FRESH_DATA_SECONDS` – Skip full fetch if data is newer (default: 23 hours)
+- `FRESH_DATA_SECONDS` – Skip full fetch if data is newer (default: 7 days; `.env.template` sets 23 hours)
+- `SCRAPE_TIMEOUT_SECONDS` – Time limit for one scholar's fetch (default: 14400, 4 hours; `0` disables). See [Scraper runs](#scraper-runs)
+- `ALLOW_PUBLICATION_SHRINK` – Set to `1` for one run to accept a much shorter publication list (default: off). See [Scraper runs](#scraper-runs)
 - `MAX_RETRIES`, `RETRY_BASE_DELAY` – Retry settings for Scholar/DOI APIs
 - `COAUTHOR_DELAY`, `PUBLICATION_DELAY` – Rate limiting (seconds)
 - `LOG_FORMAT` – Set to `json` for structured JSON logs (e.g. in Docker)
+
+## Scraper runs
+
+`python main.py <id>` fetches the profile, every publication and then every coauthor, and writes `scholar_data/<id>.json` once, when the run completes. `last_fetched` is the time that run started.
+
+- **Progress** is saved to `scholar_data/<id>.checkpoint`, which the API never lists or serves. A run that is killed or times out leaves the served file as it was, and the next run continues from the checkpoint (records over 7 days old are fetched again). Delete the file to start over.
+- **Matching:** the current Scholar listing decides which publications exist and their order. Stored DOIs are matched on `author_pub_id` and reused without requests; blank links are looked up again, and a stored DOI with a publisher addition is corrected. Publications with no DOI are searched for again on each completed run.
+- **Failures:** a publication or coauthor that cannot be fetched keeps its stored record and is tried again on the next run. If more than half of either fail, the run exits non-zero, `last_fetched` is not advanced and the checkpoint is kept; a first-ever run then publishes nothing.
+- **Shorter lists:** an empty publication list, or one at least 20% (and 3 entries) shorter than the stored one, is treated as a bad response: the run exits non-zero and changes nothing. If the removals are real, run once with `ALLOW_PUBLICATION_SHRINK=1`, for example `docker compose exec -e ALLOW_PUBLICATION_SHRINK=1 cron python main.py <id>`. A truncated coauthor list keeps the stored one.
+- **Time limit:** Scholar blocks can make `scholarly` retry forever, so each scholar is limited to `SCRAPE_TIMEOUT_SECONDS` (Unix only). As an estimate, 250 publications and 100 coauthors take one to two hours at the default delays, most on a first run with many DOI lookups.
+- **Impact factors:** if the Google Sheet cannot be read, stored values are kept.
 
 ## Container releases and nightly dependency updates
 
