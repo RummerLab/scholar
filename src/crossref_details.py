@@ -16,6 +16,7 @@ from .crossref import (
 )
 from .doi_utils import normalize_doi, plain_title, title_key
 from .publication_merge import with_listing_fields
+from .standardise import format_name, standardise_authors
 
 # Stop asking after this many failures in a row, so an outage does not take hours
 MAX_CONSECUTIVE_FAILURES = 5
@@ -143,6 +144,31 @@ def _author_string(authors: list[dict[str, Any]]) -> str:
             return ""  # an incomplete list would be worse than none
         names.append(name.replace(" and ", " & "))
     return " and ".join(names)
+
+
+def _standardised_names(authors: list[dict[str, Any]]) -> str:
+    """From Crossref's separate names: "Ingrid Van Putten" alone would split wrongly."""
+    return ", ".join(
+        format_name(_clean(author.get("family")), _clean(author.get("given")))
+        if author.get("family")
+        else _clean(author.get("name"))
+        for author in authors
+    )
+
+
+def set_standardised_authors(record: dict[str, Any]) -> None:
+    """Derive ``bib.authors_standardised``, unless it was built from Crossref's parts."""
+    bib = record["bib"]
+    if record.get("authors_source") != "crossref" or not bib.get("authors_standardised"):
+        bib["authors_standardised"] = standardise_authors(bib.get("author", ""))
+
+
+def _set_names_from_work(record: dict[str, Any], work: dict[str, Any]) -> None:
+    """Only if the record's authors are this work's, in this order."""
+    authors = work.get("author") or []
+    if authors and record["bib"].get("author") == _author_string(authors):
+        record["bib"]["authors_standardised"] = _standardised_names(authors)
+        record["authors_source"] = "crossref"
 
 
 def _bib_from_work(work: dict[str, Any]) -> dict[str, str]:
@@ -301,3 +327,5 @@ def _fill_gaps(record: dict[str, Any], work: dict[str, Any]) -> None:
     record["pub_url"] = record.get("pub_url") or _publication_url(work)
     if added:
         record["details_source"] = "crossref"
+    if "author" in added:
+        _set_names_from_work(record, work)

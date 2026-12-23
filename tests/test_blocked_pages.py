@@ -553,3 +553,25 @@ def test_stored_record_gets_its_author_names_standardised_again(blocked, doi):
     assert blocked.run() == 0
 
     assert blocked.pubs()["A"]["bib"]["authors_standardised"] == "Rummer, J. L."
+
+
+DUTCH_AUTHORS = [
+    {"given": "Jodie L.", "family": "Rummer"},
+    {"given": "Ingrid E.", "family": "Van Putten"},
+    {"given": "Vera", "family": "Te Velde"},
+    {"name": "Reef Group"},
+]
+DUTCH_NAMES = "Rummer, J. L., Van Putten, I. E., Te Velde, V., Reef Group"
+
+
+def test_crossref_family_names_are_not_split_again_by_later_runs(blocked):
+    blocked.crossref.works = [work("A", author=DUTCH_AUTHORS)]
+    blocked.fake.rows = [entry("A")]
+
+    for _run in range(2):
+        assert blocked.run() == 0
+        bib = blocked.pubs()["A"]["bib"]
+        assert bib["authors_standardised"] == DUTCH_NAMES
+        assert bib["author"] == (
+            "Jodie L. Rummer and Ingrid E. Van Putten and Vera Te Velde and Reef Group"
+        )
